@@ -2,15 +2,18 @@
 use super::*;
 use crate::cloud_sessions::AccessAction;
 use backend_protocol::{CloudResolution, CloudResultChoice, CloudWaitingResult, ExecutionLocation};
-use server_contract::{AgentSignInStatusResponse as MachineAgents, CloudStatus};
+use server_contract::{CloudStatus, CloudVmSize, CloudVmView};
 
 #[derive(Clone, Debug)]
 pub enum CloudOperation {
     Access(AccessAction),
     Location(TaskId),
-    Agents(TaskId),
+    Vm,
+    Wake,
+    Sleep(u64),
+    Resize(CloudVmSize, u64),
+    Reset(u64),
     Agent {
-        task: TaskId,
         agent: String,
         action: String,
         code: Option<String>,
@@ -36,7 +39,7 @@ pub struct CloudRequest {
 pub enum CloudAnswer {
     Access(CloudStatus),
     Location(ExecutionLocation),
-    Agents(MachineAgents),
+    Vm(Box<CloudVmView>),
     Screen(String),
     /// The move named in the request was made.
     Moved,
@@ -57,6 +60,11 @@ impl SharedApiState {
         self.inner.lock().unwrap().cloud.pending.push(request);
         self.command_flush_notify.notify_one();
     }
+    #[cfg(test)]
+    pub fn take_cloud_requests(&self) -> Vec<CloudRequest> {
+        std::mem::take(&mut self.inner.lock().unwrap().cloud.pending)
+    }
+
     pub fn take_cloud_results(&self) -> Vec<CloudResult> {
         std::mem::take(&mut self.inner.lock().unwrap().cloud.results)
     }
@@ -90,32 +98,26 @@ async fn execute(
         CloudOperation::Location(task) => Ok(CloudAnswer::Location(
             client.cloud_session(*task).await?.location,
         )),
-        CloudOperation::Agents(task) => Ok(CloudAnswer::Agents(
-            client.cloud_agent_sign_in_status(*task).await?,
-        )),
+        CloudOperation::Vm => Ok(CloudAnswer::Vm(Box::new(client.cloud_vm().await?))),
+        CloudOperation::Wake => Ok(CloudAnswer::Vm(Box::new(client.cloud_vm_wake().await?))),
+        CloudOperation::Sleep(rev) => Ok(CloudAnswer::Vm(Box::new(
+            client.cloud_vm_sleep(*rev).await?,
+        ))),
+        CloudOperation::Resize(size, rev) => Ok(CloudAnswer::Vm(Box::new(
+            client.cloud_vm_resize(*size, *rev).await?,
+        ))),
+        CloudOperation::Reset(rev) => Ok(CloudAnswer::Vm(Box::new(
+            client.cloud_vm_reset(*rev).await?,
+        ))),
         CloudOperation::Agent {
-            task,
             agent,
             action,
             code,
         } => {
-            match action.as_str() {
-                "start" => {
-                    client.cloud_agent_sign_in_start(*task, agent).await?;
-                }
-                "code" => {
-                    client
-                        .cloud_agent_sign_in_code(*task, agent, code.as_deref().unwrap_or_default())
-                        .await?;
-                }
-                "cancel" => {
-                    client.cloud_agent_sign_in_cancel(*task, agent).await?;
-                }
-                _ => anyhow::bail!("Unknown cloud machine action"),
-            }
-            Ok(CloudAnswer::Agents(
-                client.cloud_agent_sign_in_status(*task).await?,
-            ))
+            client
+                .cloud_vm_agent_sign_in_action(agent, action, code.clone())
+                .await?;
+            Ok(CloudAnswer::Vm(Box::new(client.cloud_vm().await?)))
         }
         CloudOperation::Screen(task) => {
             Ok(CloudAnswer::Screen(client.cloud_screen(*task).await?.url))
@@ -205,6 +207,45 @@ mod tests {
 
     fn task() -> TaskId {
         TASK.parse().unwrap()
+    }
+
+    #[::tokio::test]
+    async fn vm_actions_use_the_shared_route_and_the_confirmed_revision() {
+        let _drivers = crate::services::rt::testing::install_tokio();
+        let (client, server) = fake(vec![
+            ("GET /rpc/cloud/vm ", "{}"),
+            ("POST /rpc/cloud/vm/wake ", "{}"),
+            (
+                "POST /rpc/cloud/vm/resize |{\"size\":\"large\",\"revision\":17}",
+                "{}",
+            ),
+            (
+                "POST /rpc/cloud/vm/agent-sign-in/claude/code |{\"code\":\"example\"}",
+                "{}",
+            ),
+            ("GET /rpc/cloud/vm ", "{}"),
+            ("POST /rpc/cloud/vm/sleep |{\"revision\":19}", "{}"),
+            ("POST /rpc/cloud/vm/reset |{\"revision\":20}", "{}"),
+        ])
+        .await;
+        for operation in [
+            CloudOperation::Vm,
+            CloudOperation::Wake,
+            CloudOperation::Resize(server_contract::CloudVmSize::Large, 17),
+            CloudOperation::Agent {
+                agent: "claude".into(),
+                action: "code".into(),
+                code: Some("example".into()),
+            },
+            CloudOperation::Sleep(19),
+            CloudOperation::Reset(20),
+        ] {
+            assert!(matches!(
+                execute(&client, &operation).await.unwrap(),
+                CloudAnswer::Vm(_)
+            ));
+        }
+        server.await.unwrap();
     }
 
     #[::tokio::test]

@@ -8,14 +8,15 @@ use super::{decode_json, Client};
 use crate::api::ApiError;
 use domain_rules::prompt_markup::{compose_prompt, file_tag, session_tag, skill_tag};
 use mobile_link::client::RawRequest;
-use mobile_link::routes;
+use mobile_link::routes::{self, DeviceRoute, HttpMethod};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use server_contract::operator::api::SessionView;
 use server_contract::operator::routes::SESSION;
 use server_contract::operator::ErrorCode;
 use server_contract::{
-    ContextRefRequest, ReasoningEffort, SendTaskMessageRequest, SpeedMode, TaskMessageMode,
+    ContextRefRequest, ReasoningEffort, RemoteHostDetails, RemoteHostStatus,
+    SendTaskMessageRequest, SessionLocationResponse, SpeedMode, TaskMessageMode,
 };
 use std::sync::Arc;
 use tokio::sync::OnceCell;
@@ -68,6 +69,48 @@ impl AgentKind {
     pub fn runs_in_cloud(&self) -> bool {
         matches!(self.0.as_str(), "CLAUDE_CODE" | "CODEX" | "PI")
     }
+}
+
+/// A launcher's Work in row. Only the name and location reach the chip and header.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocationOption {
+    pub location: ExecutionLocation,
+    pub name: String,
+    pub enabled: bool,
+}
+
+fn host_available(details: &RemoteHostDetails) -> bool {
+    details.host.enabled && details.host.status == RemoteHostStatus::Connected
+}
+
+pub fn location_options(
+    cloud_available: bool,
+    agent: &AgentKind,
+    hosts: &[RemoteHostDetails],
+) -> Vec<LocationOption> {
+    let mut rows = vec![LocationOption {
+        location: ExecutionLocation::Computer,
+        name: "This Mac".into(),
+        enabled: true,
+    }];
+    if cloud_available {
+        rows.push(LocationOption {
+            location: ExecutionLocation::Cloud,
+            name: "Cloud".into(),
+            enabled: agent.runs_in_cloud(),
+        });
+    }
+    rows.extend(
+        hosts
+            .iter()
+            .filter(|h| h.host.enabled)
+            .map(|h| LocationOption {
+                location: ExecutionLocation::RemoteHost(h.host.id),
+                name: h.host.name.clone(),
+                enabled: host_available(h),
+            }),
+    );
+    rows
 }
 
 /// `executor_profile_id` of a message: the contract's executor profile with
@@ -448,6 +491,62 @@ impl ComposerService {
         }
     }
 
+    pub async fn remote_hosts(&self) -> Result<Vec<RemoteHostDetails>, ApiError> {
+        const HOSTS: DeviceRoute = DeviceRoute {
+            method: HttpMethod::Get,
+            template: server_contract::paths::REMOTE_HOSTS,
+        };
+        self.client.json(RawRequest::route(&HOSTS, &[])).await
+    }
+
+    /// Recheck the destination before creating a session, since a sheet may
+    /// have been open for a while or the default agent may have just arrived.
+    pub async fn check_location(
+        &self,
+        location: ExecutionLocation,
+        cloud: Option<&super::cloud::CloudAccess>,
+    ) -> Result<(), ApiError> {
+        let refusal = match location {
+            ExecutionLocation::Computer => None,
+            ExecutionLocation::Cloud => match cloud {
+                Some(access) => access.refusal_to_run_in_cloud().await,
+                None => Some(super::cloud::text::SIGN_IN_FIRST),
+            },
+            ExecutionLocation::RemoteHost(id) => {
+                let hosts = self.remote_hosts().await?;
+                let available = hosts.iter().any(|h| h.host.id == id && host_available(h));
+                (!available).then_some("This host is unavailable. Choose another location.")
+            }
+        };
+        match refusal {
+            Some(message) => Err(ApiError::new(ErrorCode::InvalidRequest, message)),
+            None => Ok(()),
+        }
+    }
+
+    /// The Mac can move a session between turns. Only read its current location.
+    pub async fn session_location(&self, session_id: &str) -> Result<Option<String>, ApiError> {
+        const SESSION_LOCATION: DeviceRoute = DeviceRoute {
+            method: HttpMethod::Get,
+            template: "/rpc/cloud/sessions/:task_id",
+        };
+        let response: SessionLocationResponse = self
+            .client
+            .json(RawRequest::route(&SESSION_LOCATION, &[session_id]))
+            .await?;
+        Ok(match response.location {
+            ExecutionLocation::Computer => None,
+            ExecutionLocation::Cloud => Some("Cloud".into()),
+            ExecutionLocation::RemoteHost(id) => Some(
+                self.remote_hosts()
+                    .await?
+                    .into_iter()
+                    .find(|h| h.host.id == id)
+                    .map_or_else(|| "Remote host".into(), |h| h.host.name),
+            ),
+        })
+    }
+
     pub fn cached_models(&self) -> Vec<ModelOption> {
         self.catalogue.get().cloned().unwrap_or_else(static_models)
     }
@@ -729,7 +828,7 @@ impl ComposerService {
         let body = SendTaskMessageRequest {
             execution_location: message
                 .execution_location
-                .map(|location| location.wire().to_string()),
+                .map(|location| location.to_string()),
             prompt: prompt.clone(),
             mode: TaskMessageMode::Auto,
             executor_profile_id: Some(
@@ -1330,5 +1429,75 @@ mod tests {
             })
         );
         assert_eq!(runtime_of_label("not json", &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+    use crate::services::ui_state::tests::{client, reply, router};
+    use crate::services::ui_state::UiStateService;
+    use mobile_link::client::testing::{default_answer, FakeDesk};
+    use serde_json::json;
+
+    const HOST: &str = "33333333-3333-4333-8333-333333333333";
+
+    fn hosts() -> Value {
+        json!([
+            {"id": HOST, "name":"dev-ubuntu", "protocol":"ssh", "base_url":"dev", "enabled":true, "status":"connected"},
+            {"id":"44444444-4444-4444-8444-444444444444","name":"build-box","base_url":"build","enabled":true,"status":"offline"},
+            {"id":"55555555-5555-4555-8555-555555555555","name":"hidden","base_url":"hidden","enabled":false,"status":"connected"}
+        ])
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn work_in_lists_enabled_hosts_and_only_allows_connected_ones() {
+        let desk = FakeDesk::new();
+        desk.answer(|r| match router(r) {
+            Some(("GET", "/rpc/remote-hosts")) => reply(r, 200, hosts()),
+            Some(("GET", "/rpc/cloud/sessions/s1")) => {
+                reply(r, 200, json!({"location": format!("host:{HOST}")}))
+            }
+            _ => default_answer(r),
+        });
+        let client = client(&desk).await;
+        let projects = ProjectsService::new(client.clone(), UiStateService::new(client.clone()));
+        let composer = ComposerService::new(client, projects);
+        let hosts = composer.remote_hosts().await.unwrap();
+        let agent = AgentKind::claude_code();
+        let rows = location_options(true, &agent, &hosts);
+        assert_eq!(
+            rows.iter()
+                .map(|r| (r.name.as_str(), r.enabled))
+                .collect::<Vec<_>>(),
+            [
+                ("This Mac", true),
+                ("Cloud", true),
+                ("dev-ubuntu", true),
+                ("build-box", false)
+            ]
+        );
+        assert_eq!(
+            rows[2].location,
+            ExecutionLocation::RemoteHost(HOST.parse().unwrap())
+        );
+        assert_eq!(
+            composer.session_location("s1").await.unwrap().as_deref(),
+            Some("dev-ubuntu")
+        );
+        assert_eq!(location_options(false, &agent, &hosts)[1], rows[2]);
+        assert_eq!(location_options(false, &agent, &[]).len(), 1);
+    }
+
+    #[test]
+    fn local_agents_see_cloud_but_cannot_select_it() {
+        for agent in AgentKind::all() {
+            let rows = location_options(true, &agent, &[]);
+            assert_eq!(rows[1].location, ExecutionLocation::Cloud);
+            assert_eq!(
+                rows[1].enabled,
+                matches!(agent.raw(), "CLAUDE_CODE" | "CODEX" | "PI")
+            );
+        }
     }
 }

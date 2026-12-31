@@ -8,7 +8,7 @@ use axum::{
 };
 use db::models::SessionLocation;
 use executors::AgentExecutionExt;
-use local_runtime::cloud;
+use local_runtime::cloud::{self, CloudClient, Instance};
 use local_runtime::{StartExecutionSessionParams, TaskService};
 use serde_json::{json, Value};
 use server_contract::{
@@ -21,11 +21,34 @@ use server_contract::{
     CloudLogCursor as LogCursor, CloudMove as Move, CloudSignInAction as SignInAction,
     CloudStatusQuery as StatusQuery,
 };
+use server_contract::{
+    CloudVmResizeRequest, CloudVmRevisionRequest, CloudVmSessionActivity as Activity,
+    CloudVmSessionSummary, CloudVmState, CloudVmView,
+};
 use server_contract::{ExecutionLocation, SessionLocationResponse};
 use uuid::Uuid;
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
+        .route(
+            "/cloud/sessions/:task_id/agent-sign-in/:agent/:action",
+            post(agent_sign_in_action),
+        )
+        .route(
+            "/cloud/sessions/:task_id/waiting-result/resolution",
+            post(resolve),
+        )
+        .route("/cloud/sessions/:task_id/location", post(move_session))
+        .route("/cloud/vm/wake", post(vm_wake))
+        .route("/cloud/vm/sleep", post(vm_sleep))
+        .route("/cloud/vm/resize", post(vm_resize))
+        .route("/cloud/vm/reset", post(vm_reset))
+        .route(
+            "/cloud/vm/agent-sign-in/:agent/:action",
+            post(vm_agent_sign_in_action),
+        )
+        .route_layer(axum::middleware::from_fn(desktop_only))
+        .route("/cloud/vm", get(vm))
         .route("/cloud/status", get(status))
         .route("/cloud/login", post(login))
         .route("/cloud/logout", post(logout))
@@ -37,10 +60,6 @@ pub(super) fn router() -> Router<AppState> {
             "/cloud/sessions/:task_id/agent-sign-in",
             get(agent_sign_in_status),
         )
-        .route(
-            "/cloud/sessions/:task_id/agent-sign-in/:agent/:action",
-            post(agent_sign_in_action),
-        )
         .route("/cloud/runs/:id/snapshot", get(snapshot))
         .route("/cloud/runs/:id/result", post(result))
         .route(
@@ -48,15 +67,326 @@ pub(super) fn router() -> Router<AppState> {
             get(waiting_result),
         )
         .route(
-            "/cloud/sessions/:task_id/waiting-result/resolution",
-            post(resolve),
-        )
-        .route("/cloud/sessions/:task_id/location", post(move_session))
-        .route(
             "/cloud/sessions/:task_id/agent-session",
             get(export_agent_session).put(import_agent_session),
         )
         .route("/cloud/runs/:id/diff", get(diff))
+}
+
+/// Guard these routes before path and body extraction, including malformed requests.
+pub(super) async fn desktop_only(
+    device: DeviceCaller,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, axum::http::StatusCode> {
+    if device.is_some() {
+        return Err(axum::http::StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(request).await)
+}
+
+fn cloud_error(error: anyhow::Error) -> ApiError {
+    ApiError::BadRequest(error.to_string())
+}
+
+async fn vm_sessions(state: &AppState) -> Result<Vec<CloudVmSessionSummary>, ApiError> {
+    // Read the same latest outcome as CloudTurn::waiting in the same SQLite
+    // snapshot as the run statuses. Never load the potentially large snapshots.
+    let rows = sqlx::query_as::<_, (Uuid, Uuid, String, String, bool, Option<String>)>(
+        "SELECT t.id, p.id, p.name, t.title,
+                EXISTS(SELECT 1 FROM task_runs r WHERE r.task_id = t.id
+                       AND r.status IN ('pending', 'running')),
+                (SELECT outcome FROM cloud_turns c WHERE c.task_id = t.id
+                 ORDER BY c.created_at DESC LIMIT 1)
+         FROM session_execution_locations l
+         JOIN task_records t ON t.id = l.task_id
+         JOIN project_records p ON p.id = t.project_id
+         WHERE l.location = 'cloud' ORDER BY p.name, t.title, t.id",
+    )
+    .fetch_all(state.pool())
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(task, project, project_name, title, running, outcome)| {
+            let activity = match outcome.as_deref() {
+                Some("diverged") => Activity::WaitingResult,
+                Some("running") => Activity::Running,
+                _ if running => Activity::Running,
+                _ => Activity::Idle,
+            };
+            CloudVmSessionSummary {
+                task_id: task.into(),
+                project_id: project.into(),
+                project_name,
+                title,
+                activity,
+            }
+        })
+        .collect())
+}
+
+async fn vm_view(
+    state: &AppState,
+    client: &CloudClient,
+    instance: Option<Instance>,
+) -> Result<CloudVmView, ApiError> {
+    let mut view = CloudVmView {
+        signed_in: true,
+        ..Default::default()
+    };
+    if let Some(vm) = instance {
+        view.instance_id = Some(vm.id);
+        view.state = super::wire::request(vm.state)?;
+        view.size = super::wire::request(vm.size)?;
+        view.desired_size = super::wire::request(vm.desired_size)?;
+        view.revision = vm.revision;
+        view.monthly_usage = vm.monthly_usage.unwrap_or_default();
+        view.failure_reason = vm.failure_reason;
+        if view.state == CloudVmState::Ready {
+            let status = client
+                .json::<Value>(
+                    &vm.endpoint,
+                    reqwest::Method::GET,
+                    "/rpc/agent-sign-in",
+                    None,
+                )
+                .await;
+            view.agents = status
+                .ok()
+                .and_then(|mut v| match v.get_mut("agents")?.take() {
+                    Value::Array(agents) => Some(agents),
+                    _ => None,
+                });
+        }
+    }
+    // Read local activity last, after any slow guest status request.
+    view.sessions = vm_sessions(state).await?;
+    view.block_reason = block_reason(&view).map(str::to_owned);
+    view.can_sleep = view.block_reason.is_none() && view.state == CloudVmState::Ready;
+    view.can_reset = view.block_reason.is_none()
+        && matches!(
+            view.state,
+            CloudVmState::Ready | CloudVmState::Sleeping | CloudVmState::Failed
+        );
+    Ok(view)
+}
+
+fn block_reason(view: &CloudVmView) -> Option<&'static str> {
+    if view
+        .sessions
+        .iter()
+        .any(|s| s.activity == Activity::WaitingResult)
+    {
+        return Some("A Cloud result is waiting for a decision");
+    }
+    if view
+        .sessions
+        .iter()
+        .any(|s| s.activity == Activity::Running)
+    {
+        return Some("A Cloud turn is running");
+    }
+    if view.state == CloudVmState::Ready {
+        let Some(agents) = &view.agents else {
+            return Some("Could not verify agent sign-ins");
+        };
+        for agent in agents {
+            if !agent.is_object() {
+                return Some("Could not verify agent sign-ins");
+            }
+            if let Some(flow) = agent.get("flow").filter(|flow| !flow.is_null()) {
+                match flow["phase"].as_str() {
+                    Some("signed_in" | "failed" | "cancelled") => {}
+                    Some("starting" | "waiting" | "verifying") => {
+                        return Some("An agent sign-in is in progress")
+                    }
+                    _ => return Some("Could not verify agent sign-ins"),
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Credential lookup is local. A failed ledger read must still surface as
+/// an error, distinct from a missing local sign-in or an empty account.
+struct VmClient(CloudClient);
+
+#[axum::async_trait]
+impl axum::extract::FromRequestParts<AppState> for VmClient {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        _: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        if let Some(client) = parts.extensions.get::<CloudClient>() {
+            return Ok(Self(client.clone()));
+        }
+        CloudClient::connect().await.map(Self).map_err(cloud_error)
+    }
+}
+
+async fn vm(
+    State(state): State<AppState>,
+    client: Option<VmClient>,
+) -> Result<Json<CloudVmView>, ApiError> {
+    let Some(VmClient(client)) = client else {
+        return Ok(Json(CloudVmView {
+            sessions: vm_sessions(&state).await?,
+            ..Default::default()
+        }));
+    };
+    let instance = client.vm_summary().await.map_err(cloud_error)?;
+    vm_view(&state, &client, instance).await.map(Json)
+}
+
+enum VmAction {
+    Wake,
+    Sleep(u64),
+    Resize(CloudVmResizeRequest),
+    Reset(u64),
+}
+
+async fn current_vm(client: &CloudClient) -> Result<Instance, ApiError> {
+    client
+        .vm_summary()
+        .await
+        .map_err(cloud_error)?
+        .ok_or(ApiError::NotFound)
+}
+
+async fn manage(
+    state: &AppState,
+    client: &CloudClient,
+    action: VmAction,
+) -> Result<Json<CloudVmView>, ApiError> {
+    let vm = current_vm(client).await?;
+    let id = vm.id.clone();
+    let revision = match action {
+        VmAction::Wake => None,
+        VmAction::Resize(body) => Some(body.revision),
+        VmAction::Sleep(rev) | VmAction::Reset(rev) => Some(rev),
+    };
+    if revision.is_some_and(|rev| rev != vm.revision) {
+        return Err(ApiError::BadRequest(
+            "Cloud VM changed. Refresh before confirming again.".into(),
+        ));
+    }
+    let updated = match action {
+        VmAction::Wake => client.wake_vm(&id).await,
+        VmAction::Resize(body) => {
+            client
+                .resize_vm(&id, body.size.as_str(), body.revision)
+                .await
+        }
+        VmAction::Sleep(revision) | VmAction::Reset(revision) => {
+            let view = vm_view(state, client, Some(vm)).await?;
+            if let Some(reason) = view.block_reason {
+                return Err(ApiError::BadRequest(reason));
+            }
+            if matches!(action, VmAction::Reset(_)) {
+                if !view.can_reset {
+                    return Err(ApiError::BadRequest(
+                        "Cloud VM cannot be reset in its current state".into(),
+                    ));
+                }
+                client.reset_vm(&id, revision).await.map_err(cloud_error)?;
+                sqlx::query(
+                    "UPDATE session_execution_locations
+                     SET instance_id = NULL, endpoint = NULL WHERE location = 'cloud'",
+                )
+                .execute(state.pool())
+                .await?;
+                return Ok(Json(CloudVmView {
+                    signed_in: true,
+                    sessions: view.sessions,
+                    monthly_usage: view.monthly_usage,
+                    ..Default::default()
+                }));
+            }
+            if view.state == CloudVmState::Sleeping {
+                return Ok(Json(view));
+            }
+            if !view.can_sleep {
+                return Err(ApiError::BadRequest(
+                    "Cloud VM cannot sleep in its current state".into(),
+                ));
+            }
+            client.sleep_vm(&id, revision).await
+        }
+    }
+    .map_err(cloud_error)?;
+    vm_view(state, client, Some(updated)).await.map(Json)
+}
+
+async fn vm_wake(
+    VmClient(client): VmClient,
+    State(state): State<AppState>,
+) -> Result<Json<CloudVmView>, ApiError> {
+    manage(&state, &client, VmAction::Wake).await
+}
+
+async fn vm_sleep(
+    VmClient(client): VmClient,
+    State(state): State<AppState>,
+    Json(body): Json<CloudVmRevisionRequest>,
+) -> Result<Json<CloudVmView>, ApiError> {
+    manage(&state, &client, VmAction::Sleep(body.revision)).await
+}
+
+async fn vm_resize(
+    VmClient(client): VmClient,
+    State(state): State<AppState>,
+    Json(body): Json<CloudVmResizeRequest>,
+) -> Result<Json<CloudVmView>, ApiError> {
+    manage(&state, &client, VmAction::Resize(body)).await
+}
+
+async fn vm_reset(
+    VmClient(client): VmClient,
+    State(state): State<AppState>,
+    Json(body): Json<CloudVmRevisionRequest>,
+) -> Result<Json<CloudVmView>, ApiError> {
+    manage(&state, &client, VmAction::Reset(body.revision)).await
+}
+
+async fn vm_agent_sign_in_action(
+    VmClient(client): VmClient,
+    Path((agent, action)): Path<(String, String)>,
+    body: Option<Json<SignInAction>>,
+) -> Result<Json<Value>, ApiError> {
+    let body = sign_in_body(&agent, &action, body)?;
+    let vm = current_vm(&client).await?;
+    let vm = if action == "start" {
+        client.wake_for_sign_in(vm).await.map_err(cloud_error)?
+    } else if vm.state == "ready" {
+        vm
+    } else {
+        return Err(ApiError::BadRequest("Cloud VM is not running".into()));
+    };
+    let path = format!("/rpc/agent-sign-in/{agent}/{action}");
+    client
+        .json(&vm.endpoint, reqwest::Method::POST, &path, Some(body))
+        .await
+        .map(Json)
+        .map_err(cloud_error)
+}
+
+fn sign_in_body(
+    agent: &str,
+    action: &str,
+    body: Option<Json<SignInAction>>,
+) -> Result<Value, ApiError> {
+    if !matches!(agent, "claude" | "codex") {
+        return Err(ApiError::BadRequest(format!("Unknown agent: {agent}")));
+    }
+    let body = match action {
+        "start" | "cancel" => json!({}),
+        "code" => json!({ "code": body.and_then(|b| b.0.code).unwrap_or_default() }),
+        other => return Err(ApiError::BadRequest(format!("Unknown action: {other}"))),
+    };
+    Ok(body)
 }
 
 /// A paired device never gets the sign-in link: the sign-in it belongs to
@@ -167,7 +497,8 @@ async fn agent_sign_in_status(
     let answer = async {
         cloud::CloudClient::connect()
             .await?
-            .json::<Value>(&endpoint, reqwest::Method::GET, "/rpc/agent-sign-in", None)
+            .session(&endpoint, task_id)
+            .json::<Value>(reqwest::Method::GET, "/rpc/agent-sign-in", None)
             .await
     };
     Ok(Json(answer.await.map_err(|e: anyhow::Error| {
@@ -182,14 +513,7 @@ async fn agent_sign_in_action(
     Path((task_id, agent, action)): Path<(Uuid, String, String)>,
     body: Option<Json<SignInAction>>,
 ) -> Result<Json<Value>, ApiError> {
-    if !matches!(agent.as_str(), "claude" | "codex") {
-        return Err(ApiError::BadRequest(format!("Unknown agent: {agent}")));
-    }
-    let body = match action.as_str() {
-        "start" | "cancel" => json!({}),
-        "code" => json!({ "code": body.and_then(|b| b.0.code).unwrap_or_default() }),
-        other => return Err(ApiError::BadRequest(format!("Unknown action: {other}"))),
-    };
+    let body = sign_in_body(&agent, &action, body)?;
     if !in_cloud(&state, task_id).await? {
         return Err(ApiError::BadRequest(
             "This session does not run in Cloud".into(),
@@ -206,7 +530,8 @@ async fn agent_sign_in_action(
                 .map_err(|e| anyhow::anyhow!(e.to_string()))?
         };
         client
-            .json::<Value>(&endpoint, reqwest::Method::POST, &path, Some(body))
+            .session(&endpoint, task_id)
+            .json::<Value>(reqwest::Method::POST, &path, Some(body))
             .await
     };
     Ok(Json(answer.await.map_err(|e: anyhow::Error| {
@@ -299,12 +624,34 @@ async fn start(
     }))
 }
 
+/// The gateway knows the owner's session bindings. Only the guest knows
+/// which checkout a run ID actually refers to.
+async fn session_run(
+    state: &AppState,
+    id: Uuid,
+    headers: &axum::http::HeaderMap,
+) -> Result<(db::models::TaskRun, Uuid), ApiError> {
+    let session = headers
+        .get("X-Chro-Session-Id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Uuid>().ok())
+        .ok_or(ApiError::NotFound)?;
+    let run = db::models::TaskRun::get(state.pool(), id).await?;
+    if run.workspace_path.as_deref().map(std::path::Path::new)
+        != Some(&repository_path(state, session))
+    {
+        return Err(ApiError::NotFound);
+    }
+    Ok((run, session))
+}
+
 async fn snapshot(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
     Query(query): Query<LogCursor>,
 ) -> Result<Json<CloudSnapshotResponse>, ApiError> {
-    let run = db::models::TaskRun::get(state.pool(), id).await?;
+    let (run, _) = session_run(&state, id, &headers).await?;
     let (logs, log_cursor, caught_up) = state
         .runtime()
         .cloud_log_page(id, query.cursor)
@@ -335,20 +682,13 @@ async fn snapshot(
 async fn result(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<CloudResultResponse>, ApiError> {
-    let run = db::models::TaskRun::get(state.pool(), id).await?;
+    let (_, session) = session_run(&state, id, &headers).await?;
     if state.runtime().cloud_run_active(id).await {
         return Err(ApiError::BadRequest("The turn is still running".into()));
     }
-    let path = run
-        .workspace_path
-        .ok_or_else(|| ApiError::BadRequest("Missing run workspace".into()))?;
-    let path = std::path::PathBuf::from(path);
-    let session: Uuid = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.parse().ok())
-        .ok_or_else(|| ApiError::BadRequest("This run is not a cloud session's".into()))?;
+    let path = repository_path(&state, session);
     let reference = cloud::transport::refs::result(session, id);
     let nested = cloud::transport::refs::result_nested(session, id);
     let record = async {
@@ -476,14 +816,13 @@ async fn import_agent_session(
 async fn diff(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<CloudDiffResponse>, ApiError> {
-    let run = db::models::TaskRun::get(state.pool(), id).await?;
-    let path = run
-        .workspace_path
-        .ok_or_else(|| ApiError::BadRequest("Missing run workspace".into()))?;
+    let (_, session) = session_run(&state, id, &headers).await?;
+    let path = repository_path(&state, session);
     let git = state.runtime().git().clone();
     let diffs = tokio::task::spawn_blocking(move || -> Result<_, git::GitServiceError> {
-        let path = std::path::Path::new(&path);
+        let path = path.as_path();
         let base = git.get_base_commit(path, "cloud-base", "cloud-base")?;
         git.get_diffs(
             git::DiffTarget::Worktree {
@@ -506,4 +845,341 @@ async fn diff(
         entry: json!({"type": "json_patch", "payload": [{"op": "add", "path": "/diffs", "value": values}]}),
         settled: !state.runtime().cloud_run_active(id).await,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{operator::DeviceAdmission, test_support};
+    use axum::{
+        body::{Body, Bytes},
+        http::{Method, Request, StatusCode, Uri},
+        Extension,
+    };
+    use db::models::{CloudTurn, CloudTurnOutcome, TaskRun};
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn run_rpc_checks_the_bound_session_against_the_checkout() {
+        let app = test_support::app().await;
+        let project = app.project("cloud").await;
+        let task = app.task(&project, "guest run").await;
+        let session = Uuid::new_v4();
+        let mut run = TaskRun::new_local(task.id, None);
+        run.workspace_path = Some(
+            repository_path(&app.state, session)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        run.insert(app.pool()).await.unwrap();
+        let routes = crate::routes::protected_routes().with_state(app.state);
+        for (method, action) in [
+            (Method::GET, "snapshot"),
+            (Method::GET, "diff"),
+            (Method::POST, "result"),
+        ] {
+            for selected in [None, Some(Uuid::new_v4()), Some(session)] {
+                if selected == Some(session) && action != "snapshot" {
+                    continue;
+                }
+                let mut request = Request::builder()
+                    .method(method.clone())
+                    .uri(format!("/rpc/cloud/runs/{}/{action}", run.id));
+                if let Some(value) = selected {
+                    request = request.header("X-Chro-Session-Id", value.to_string());
+                }
+                let reply = routes
+                    .clone()
+                    .oneshot(request.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    reply.status(),
+                    if selected == Some(session) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::NOT_FOUND
+                    }
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn paired_devices_cannot_change_cloud_state_even_with_an_empty_body() {
+        let app = test_support::app().await;
+        let routes = crate::routes::protected_routes().with_state(app.state);
+        for path in [
+            "cloud/sessions/id/location",
+            "cloud/sessions/id/waiting-result/resolution",
+            "cloud/sessions/id/agent-sign-in/claude/code",
+            "cloud/vm/wake",
+            "cloud/vm/sleep",
+            "cloud/vm/resize",
+            "cloud/vm/reset",
+            "cloud/vm/agent-sign-in/codex/start",
+            "cloud/vm/agent-sign-in/claude/code",
+            "cloud/vm/agent-sign-in/codex/cancel",
+            "agent-sign-in/codex/start",
+            "agent-sign-in/claude/code",
+            "agent-sign-in/codex/cancel",
+        ] {
+            let request = Request::post(format!("/rpc/{path}"))
+                .extension(DeviceAdmission {
+                    device_id: Uuid::new_v4(),
+                })
+                .body(Body::empty())
+                .unwrap();
+            let response = routes.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        }
+    }
+
+    #[derive(Default)]
+    struct Ledger {
+        ready: bool,
+        signing_in: bool,
+        calls: Vec<(String, Value)>,
+    }
+
+    async fn mock(
+        app: &test_support::TestApp,
+    ) -> (Router, Arc<Mutex<Ledger>>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let client = CloudClient::from_credentials(
+            cloud::CloudSettings {
+                control_plane_url: base.clone(),
+                audience: "test".into(),
+                transfer_url: base.clone(),
+            },
+            "test-token".into(),
+        )
+        .unwrap();
+        let ledger = Arc::new(Mutex::new(Ledger::default()));
+        let shared = ledger.clone();
+        let mock = Router::new().fallback(move |method: Method, uri: Uri, bytes: Bytes| {
+            let ledger = shared.clone();
+            let endpoint = base.clone();
+            async move {
+                let mut ledger = ledger.lock().unwrap();
+                let path = format!("{method} {uri}");
+                ledger.calls.push((
+                    path.clone(),
+                    if bytes.is_empty() {
+                        Value::Null
+                    } else {
+                        serde_json::from_slice(&bytes).unwrap()
+                    },
+                ));
+                let sleeping = json!({"id":"vm","state":"sleeping","endpoint":null,"revision":7});
+                let ready = json!({"id":"vm","state":"ready","endpoint":endpoint,"revision":7});
+                Json(match path.as_str() {
+                    "GET /v1/instances" => {
+                        json!({"instance":if ledger.ready {ready} else {sleeping}})
+                    }
+                    "GET /rpc/agent-sign-in" if ledger.signing_in => {
+                        json!({"agents":[{"agent":"codex","flow":{"phase":"waiting"}}]})
+                    }
+                    "GET /rpc/agent-sign-in" => json!({"agents":[]}),
+                    "POST /v1/instances/vm/wake" => {
+                        ledger.ready = true;
+                        ready
+                    }
+                    "POST /v1/instances/vm/sleep" => {
+                        ledger.ready = false;
+                        sleeping
+                    }
+                    "POST /v1/instances/vm/resize" => {
+                        json!({"id":"vm","state":"resizing","desired_size":"large"})
+                    }
+                    "DELETE /v1/instances/vm" | "GET /health" => json!({}),
+                    "POST /rpc/agent-sign-in/claude/start" => json!({"flow":{"phase":"starting"}}),
+                    _ => panic!("unexpected request {path}"),
+                })
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+        let routes = crate::routes::protected_routes()
+            .with_state(app.state.clone())
+            .layer(Extension(client));
+        (routes, ledger, server)
+    }
+
+    async fn rpc(routes: &Router, suffix: &str, body: Value, expected: StatusCode) -> Value {
+        let path = format!("/rpc/cloud/vm{suffix}");
+        let request = if suffix.is_empty() {
+            Request::get(&path)
+        } else {
+            Request::post(&path)
+        };
+        let response = routes
+            .clone()
+            .oneshot(
+                request
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert_eq!(
+            status,
+            expected,
+            "{path}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice(&bytes).unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn vm_reads_are_passive_and_reset_only_forgets_cloud_endpoints() {
+        let app = test_support::app().await;
+        let project = app.project("project").await;
+        let task = app.task(&project, "cloud").await;
+        let local = app.task(&project, "local").await;
+        SessionLocation::set(app.pool(), task.id, ExecutionLocation::Cloud)
+            .await
+            .unwrap();
+        SessionLocation::set(app.pool(), local.id, ExecutionLocation::Computer)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE session_execution_locations SET instance_id = 'old', endpoint = 'old'")
+            .execute(app.pool())
+            .await
+            .unwrap();
+        let (routes, ledger, server) = mock(&app).await;
+        let view = rpc(&routes, "", Value::Null, StatusCode::OK).await;
+        assert_eq!(view["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(view["sessions"][0]["title"], "cloud");
+        assert_eq!(view["sessions"][0]["project_name"], project.name);
+        assert_eq!(view["state"], "sleeping");
+        assert_eq!(view["can_reset"], true);
+        assert!(view["agents"].is_null());
+        assert_eq!(ledger.lock().unwrap().calls.len(), 1);
+        let revision = json!({"revision":7});
+        rpc(
+            &routes,
+            "/reset",
+            json!({"revision":6}),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(ledger.lock().unwrap().calls.len(), 2);
+        let view = rpc(&routes, "/reset", revision, StatusCode::OK).await;
+        assert_eq!(view["state"], "none");
+        assert_eq!(
+            ledger.lock().unwrap().calls.last().unwrap(),
+            &(
+                "DELETE /v1/instances/vm".into(),
+                json!({"scope":"instance","revision":7})
+            )
+        );
+        let rows: Vec<(String,Option<String>,Option<String>)> = sqlx::query_as("SELECT location,instance_id,endpoint FROM session_execution_locations ORDER BY location").fetch_all(app.pool()).await.unwrap();
+        assert_eq!(
+            rows,
+            [
+                ("cloud".into(), None, None),
+                ("computer".into(), Some("old".into()), Some("old".into()))
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn running_turn_pending_result_and_sign_in_each_block_both_actions() {
+        let app = test_support::app().await;
+        let project = app.project("work").await;
+        let task = app.task(&project, "other session").await;
+        SessionLocation::set(app.pool(), task.id, ExecutionLocation::Cloud)
+            .await
+            .unwrap();
+        let run = TaskRun::new_local(task.id, None);
+        run.insert(app.pool()).await.unwrap();
+        let (routes, ledger, server) = mock(&app).await;
+        ledger.lock().unwrap().ready = true;
+        for activity in ["running", "waiting_result", "idle"] {
+            if activity == "waiting_result" {
+                sqlx::query("UPDATE task_runs SET status = 'completed' WHERE id = ?")
+                    .bind(run.id)
+                    .execute(app.pool())
+                    .await
+                    .unwrap();
+                CloudTurn::start(app.pool(), run.id, task.id, "[]")
+                    .await
+                    .unwrap();
+                CloudTurn::finish(app.pool(), run.id, Some("[]"), CloudTurnOutcome::Diverged)
+                    .await
+                    .unwrap();
+            } else if activity == "idle" {
+                CloudTurn::finish(app.pool(), run.id, None, CloudTurnOutcome::Kept)
+                    .await
+                    .unwrap();
+                ledger.lock().unwrap().signing_in = true;
+            }
+            let view = rpc(&routes, "", Value::Null, StatusCode::OK).await;
+            assert_eq!(view["sessions"][0]["activity"], activity);
+            assert_eq!(view["can_sleep"], false);
+            assert_eq!(view["can_reset"], false);
+            assert!(view["block_reason"].is_string());
+            for path in ["/sleep", "/reset"] {
+                rpc(
+                    &routes,
+                    path,
+                    json!({"revision":7}),
+                    StatusCode::BAD_REQUEST,
+                )
+                .await;
+            }
+        }
+        assert!(ledger
+            .lock()
+            .unwrap()
+            .calls
+            .iter()
+            .all(|(path, _)| path.starts_with("GET ")));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn vm_actions_use_management_identity_without_a_session() {
+        let app = test_support::app().await;
+        let (routes, ledger, server) = mock(&app).await;
+        let view = rpc(&routes, "/wake", json!({}), StatusCode::OK).await;
+        assert_eq!(view["can_sleep"], true);
+        let view = rpc(
+            &routes,
+            "/resize",
+            json!({"size":"large","revision":7}),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(view["desired_size"], "large");
+        let view = rpc(&routes, "/sleep", json!({"revision":7}), StatusCode::OK).await;
+        assert_eq!(view["state"], "sleeping");
+        let flow = rpc(
+            &routes,
+            "/agent-sign-in/claude/start",
+            json!({}),
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(flow["flow"]["phase"], "starting");
+        let calls = &ledger.lock().unwrap().calls;
+        assert!(calls.contains(&(
+            "POST /v1/instances/vm/sleep".into(),
+            json!({"revision":7,"scope":"instance"})
+        )));
+        assert!(calls.contains(&(
+            "POST /v1/instances/vm/resize".into(),
+            json!({"revision":7,"size":"large"})
+        )));
+        assert!(calls.contains(&("GET /health".into(), Value::Null)));
+        server.abort();
+    }
 }

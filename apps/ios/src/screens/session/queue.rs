@@ -333,17 +333,19 @@ fn row(
                 })
             }),
         )
-        .child(
-            action(
-                SharedString::from(format!("queue-send-{id}")),
-                "send-horizontal",
-                cx,
+        .when(!screen.cloud_result.blocks_send(), |row| {
+            row.child(
+                action(
+                    SharedString::from(format!("queue-send-{id}")),
+                    "send-horizontal",
+                    cx,
+                )
+                .on_click({
+                    let id = id.clone();
+                    cx.listener(move |this, _, _, cx| this.send_queued_now(id.clone(), cx))
+                }),
             )
-            .on_click({
-                let id = id.clone();
-                cx.listener(move |this, _, _, cx| this.send_queued_now(id.clone(), cx))
-            }),
-        )
+        })
         .child(
             action(SharedString::from(format!("unqueue-{id}")), "x", cx).on_click({
                 let id = id.clone();
@@ -405,6 +407,9 @@ impl SessionScreen {
     }
 
     fn send_queued_now(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.cloud_result.blocks_send() {
+            return;
+        }
         let call = self.service.send_queued_now(&self.session_id, &id);
         self.queue_call(call, false, cx);
     }

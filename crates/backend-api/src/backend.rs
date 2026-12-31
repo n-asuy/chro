@@ -47,7 +47,9 @@ use backend_protocol::{
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
-use server_contract::GitFailure;
+use server_contract::{
+    CloudVmResizeRequest, CloudVmRevisionRequest, CloudVmSize, CloudVmView, GitFailure,
+};
 use ui_core::host::{HostError, Method, Request, Response, Transport};
 
 use super::rt;
@@ -2336,6 +2338,69 @@ impl<A: HttpAdapter> Backend<A> {
         .await
     }
 
+    pub async fn cloud_vm(&self) -> Result<CloudVmView> {
+        // A ready guest probes both agent CLIs before returning the view.
+        self.json_response(
+            get("/rpc/cloud/vm").timeout(Duration::from_secs(125)),
+            "cloud_vm",
+        )
+        .await
+    }
+
+    pub async fn cloud_vm_wake(&self) -> Result<CloudVmView> {
+        self.json_response(post("/rpc/cloud/vm/wake").git_paced(), "cloud_vm_wake")
+            .await
+    }
+
+    pub async fn cloud_vm_sleep(&self, revision: u64) -> Result<CloudVmView> {
+        self.json_response(
+            post("/rpc/cloud/vm/sleep")
+                .json(&CloudVmRevisionRequest { revision })
+                .git_paced(),
+            "cloud_vm_sleep",
+        )
+        .await
+    }
+
+    pub async fn cloud_vm_resize(&self, size: CloudVmSize, revision: u64) -> Result<CloudVmView> {
+        self.json_response(
+            post("/rpc/cloud/vm/resize")
+                .json(&CloudVmResizeRequest { size, revision })
+                .git_paced(),
+            "cloud_vm_resize",
+        )
+        .await
+    }
+
+    pub async fn cloud_vm_reset(&self, revision: u64) -> Result<CloudVmView> {
+        self.json_response(
+            post("/rpc/cloud/vm/reset")
+                .json(&CloudVmRevisionRequest { revision })
+                .git_paced(),
+            "cloud_vm_reset",
+        )
+        .await
+    }
+
+    pub async fn cloud_vm_agent_sign_in_action(
+        &self,
+        agent: &str,
+        action: &str,
+        code: Option<String>,
+    ) -> Result<serde_json::Value> {
+        if !matches!(agent, "claude" | "codex") || !matches!(action, "start" | "code" | "cancel") {
+            bail!("Unknown Cloud agent or sign-in action");
+        }
+        let call = post(format!("/rpc/cloud/vm/agent-sign-in/{agent}/{action}"));
+        let call = if action == "code" {
+            call.json(&server_contract::CloudSignInAction { code })
+        } else {
+            call.json(&serde_json::json!({}))
+        };
+        self.json_response(call.git_paced(), "cloud_vm_agent_sign_in_action")
+            .await
+    }
+
     pub async fn cloud_status(&self) -> Result<backend_protocol::CloudStatus> {
         self.json_response(get("/rpc/cloud/status"), "cloud_status")
             .await
@@ -3173,6 +3238,49 @@ mod issue_tests {
             requests: RefCell::default(),
             body,
         })
+    }
+
+    #[test]
+    fn cloud_vm_actions_send_the_confirmed_revision() {
+        use serde_json::json;
+        let mut runtime = crate::test_support::TestRuntime::new();
+        let transport = recorder(r#"{"state":"sleeping","revision":17}"#);
+        let client = Backend::new(transport.clone());
+        runtime.pool.run_until(async {
+            let view = client.cloud_vm().await.unwrap();
+            assert_eq!(view.state, server_contract::CloudVmState::Sleeping);
+            client.cloud_vm_wake().await.unwrap();
+            client.cloud_vm_sleep(view.revision).await.unwrap();
+            client
+                .cloud_vm_resize(server_contract::CloudVmSize::Large, view.revision)
+                .await
+                .unwrap();
+            client.cloud_vm_reset(view.revision).await.unwrap();
+            client
+                .cloud_vm_agent_sign_in_action("claude", "code", Some("a#b".into()))
+                .await
+                .unwrap();
+        });
+        let requests = transport.requests.borrow();
+        assert_eq!(requests.len(), 6);
+        assert_eq!(requests[0].method, Method::Get);
+        assert_eq!(requests[0].path_and_query, "/rpc/cloud/vm");
+        for (request, suffix) in requests[1..].iter().zip([
+            "wake",
+            "sleep",
+            "resize",
+            "reset",
+            "agent-sign-in/claude/code",
+        ]) {
+            assert_eq!(request.method, Method::Post);
+            assert_eq!(request.path_and_query, format!("/rpc/cloud/vm/{suffix}"));
+        }
+        let body =
+            |i: usize| serde_json::from_slice::<serde_json::Value>(&requests[i].body).unwrap();
+        assert_eq!(body(2), json!({"revision":17}));
+        assert_eq!(body(3), json!({"size":"large","revision":17}));
+        assert_eq!(body(4), body(2));
+        assert_eq!(body(5), json!({"code":"a#b"}));
     }
 
     #[test]

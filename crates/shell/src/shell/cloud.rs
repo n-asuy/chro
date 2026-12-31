@@ -1,8 +1,10 @@
 use super::settings::{settings_card, settings_row};
 use super::*;
-use crate::cloud_sessions::{AccessAction, ExecutionLocation, MoveStart, NoticeView};
+use crate::cloud_sessions::{AccessAction, ExecutionLocation, NoticeView};
 use crate::services::{CloudAnswer, CloudOperation, CloudRequest};
 use backend_protocol::CloudResultChoice;
+
+mod vm;
 
 impl ChroShell {
     pub(super) fn cloud_new_session_eligible(&self, tab: TabId, cx: &App) -> bool {
@@ -112,17 +114,17 @@ impl ChroShell {
             cx.background_executor()
                 .timer(Duration::from_millis(delay))
                 .await;
-            let _ = shell.update(cx, |shell, _cx| {
+            let _ = shell.update(cx, |shell, cx| {
                 let current = match &operation {
                     CloudOperation::Access(_) => shell.cloud.access.revision == revision,
-                    CloudOperation::Agents(task) => shell
-                        .cloud
-                        .machines
-                        .get(task)
-                        .is_some_and(|m| m.revision == revision),
+                    CloudOperation::Vm => {
+                        shell.cloud.vm.generation == revision && shell.cloud.vm.polling()
+                    }
                     _ => false,
                 };
-                if current {
+                if current && matches!(operation, CloudOperation::Vm) {
+                    shell.refresh_cloud_vm(cx);
+                } else if current {
                     shell.cloud_request(revision, operation);
                 }
             });
@@ -153,9 +155,11 @@ impl ChroShell {
                 _ => None,
             })
             .collect::<HashSet<_>>();
-        self.cloud.machines.retain(|task, _| tasks.contains(task));
+        self.cloud
+            .session_locations
+            .retain(|task, _| tasks.contains(task));
         self.cloud.notices.retain(|task, _| tasks.contains(task));
-        self.cloud.codes.retain(|(task, _), _| tasks.contains(task));
+        let mut refresh_vm = false;
         if self.cloud.menu.is_some_and(|task| !tasks.contains(&task)) {
             self.cloud.menu = None;
         }
@@ -169,7 +173,7 @@ impl ChroShell {
         let watch_results = self.feature_flag_enabled("cloud_sessions", true);
         for task in tasks {
             if let std::collections::hash_map::Entry::Vacant(entry) =
-                self.cloud.machines.entry(task)
+                self.cloud.session_locations.entry(task)
             {
                 entry.insert(Default::default());
                 self.cloud_request(0, CloudOperation::Location(task));
@@ -199,6 +203,7 @@ impl ChroShell {
                 .observe_turns(key)
             {
                 self.cloud_request(revision, CloudOperation::WaitingResult(task));
+                refresh_vm |= self.session_location(task) == Some(ExecutionLocation::Cloud);
             }
         }
         for answer in self.api.take_cloud_results() {
@@ -226,6 +231,20 @@ impl ChroShell {
                                 self.cloud.access.status.clone(),
                             );
                         let signed_in = self.cloud.access.enabled();
+                        if !signed_in || before.3.email != self.cloud.access.status.email {
+                            self.cloud.vm.clear();
+                            self.cloud.codes.clear();
+                            self.cloud.menu = None;
+                        }
+                        if signed_in
+                            && (!before.3.signed_in
+                                || before.3.email != self.cloud.access.status.email)
+                        {
+                            refresh_vm |= self.cloud.session_locations.values().any(|m| m.cloud())
+                                || self.settings_state.settings_modal_open
+                                    && self.settings_state.settings_section
+                                        == crate::settings_view::SettingsSection::CloudLocations;
+                        }
                         if received_status && self.beta.enabled("cloud_sessions", true) != signed_in
                         {
                             self.beta.set("cloud_sessions", signed_in);
@@ -248,15 +267,15 @@ impl ChroShell {
                 CloudOperation::Location(task) => {
                     if let Ok(CloudAnswer::Location(location)) = answer.result {
                         self.record_session_location(task, location);
-                        let open = match self.cloud.machines.get_mut(&task) {
-                            Some(machine) => {
-                                machine.set_location(location);
+                        let open = match self.cloud.session_locations.get_mut(&task) {
+                            Some(session) => {
+                                session.set_location(location);
                                 true
                             }
                             None => false,
                         };
                         if open && location == ExecutionLocation::Cloud {
-                            self.cloud_request(0, CloudOperation::Agents(task));
+                            refresh_vm = true;
                         }
                         cx.notify();
                     }
@@ -268,20 +287,19 @@ impl ChroShell {
                         _ => continue,
                     };
                     let moved = result.is_ok();
-                    let Some(machine) = self.cloud.machines.get_mut(&task) else {
+                    let Some(session) = self.cloud.session_locations.get_mut(&task) else {
                         continue;
                     };
-                    if !machine.apply_move(revision, location, result) {
+                    if !session.apply_move(revision, location, result) {
                         continue;
                     }
                     if moved {
                         if self.cloud.location_menu == Some(task) {
                             self.cloud.location_menu = None;
                         }
-                        if location == ExecutionLocation::Cloud {
-                            let machine_revision = machine.revision;
-                            self.cloud_request(machine_revision, CloudOperation::Agents(task));
-                        } else if self.cloud.menu == Some(task) {
+                        self.record_session_location(task, location);
+                        refresh_vm = true;
+                        if location != ExecutionLocation::Cloud && self.cloud.menu == Some(task) {
                             self.cloud.menu = None;
                         }
                     }
@@ -307,139 +325,153 @@ impl ChroShell {
                     };
                     if let Some(notice) = self.cloud.notices.get_mut(&task) {
                         notice.apply_resolution(revision, result);
+                        refresh_vm = true;
                         cx.notify();
                     }
                 }
-                CloudOperation::Agents(task) | CloudOperation::Agent { task, .. } => {
-                    let Some(machine) = self.cloud.machines.get_mut(&task) else {
-                        continue;
-                    };
-                    if machine.revision != revision {
+                CloudOperation::Vm
+                | CloudOperation::Wake
+                | CloudOperation::Sleep(_)
+                | CloudOperation::Resize(..)
+                | CloudOperation::Reset(_)
+                | CloudOperation::Agent { .. } => {
+                    let vm = &mut self.cloud.vm;
+                    if vm.generation != revision {
                         continue;
                     }
-                    let urls = match answer.result {
-                        Ok(CloudAnswer::Agents(agents)) => machine.apply_agents(agents.agents),
-                        Err(error) => {
-                            machine.agents = None;
-                            if let CloudOperation::Agent { ref agent, .. } =
-                                answer.request.operation
-                            {
-                                machine.open_pages.remove(agent);
-                                machine.error = Some(error);
+                    vm.pending = false;
+                    refresh_vm |= std::mem::take(&mut vm.refresh_after);
+                    match answer.result {
+                        Ok(CloudAnswer::Vm(view)) if view.signed_in => {
+                            let urls = vm.apply(*view);
+                            if vm.polling() {
+                                self.cloud_poll_later(revision, CloudOperation::Vm, 2500, cx);
                             }
-                            Vec::new()
+                            for url in urls {
+                                self.open_external_url(&url, cx);
+                            }
+                        }
+                        Ok(CloudAnswer::Vm(_)) => {
+                            vm.clear();
+                            self.cloud.codes.clear();
+                            self.cloud_access_action(AccessAction::Refresh, cx);
+                        }
+                        Err(error) => {
+                            vm.open_pages.clear();
+                            vm.confirm = None;
+                            vm.error = Some(crate::cloud_sessions::localized_key(
+                                &error,
+                                T::CloudVmRetry,
+                            ));
+                            refresh_vm |= !matches!(answer.request.operation, CloudOperation::Vm);
                         }
                         _ => continue,
-                    };
-                    let polling = machine.polling();
-                    for url in urls {
-                        self.open_external_url(&url, cx);
-                    }
-                    if polling {
-                        self.cloud_poll_later(revision, CloudOperation::Agents(task), 1500, cx);
                     }
                     cx.notify();
                 }
                 CloudOperation::Screen(task) => {
-                    let Some(machine) = self.cloud.machines.get_mut(&task) else {
+                    let Some(session) = self.cloud.session_locations.get_mut(&task) else {
                         continue;
                     };
-                    machine.opening_screen = false;
+                    session.opening_screen = false;
                     match answer.result {
                         Ok(CloudAnswer::Screen(url)) => self.open_external_url(&url, cx),
-                        Err(error) => machine.error = Some(error),
+                        Err(_) => self.cloud.vm.error = Some(T::CloudErrorConnection),
                         _ => {}
                     }
                     cx.notify();
                 }
             }
         }
+        if refresh_vm {
+            self.refresh_cloud_vm(cx);
+        }
         self.sync_remote_hosts(cx);
     }
 
-    fn cloud_agent_action(
-        &mut self,
-        task: TaskId,
-        agent: String,
-        action: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let code = if action == "code" {
-            self.cloud
-                .codes
-                .get(&(task, agent.clone()))
-                .map(|input| input.read(cx).content().trim().to_owned())
-        } else {
-            None
-        };
-        if action == "code" && code.as_ref().is_none_or(|c| c.is_empty()) {
+    pub(super) fn refresh_cloud_vm(&mut self, cx: &mut Context<Self>) {
+        if !self.cloud.access.enabled() {
             return;
         }
-        let machine = self.cloud.machines.entry(task).or_default();
-        machine.revision += 1;
-        machine.error = None;
-        if action == "start" {
-            machine.open_pages.insert(agent.clone());
-        }
-        let revision = machine.revision;
-        if action != "code" {
-            if let Some(input) = self.cloud.codes.get(&(task, agent.clone())) {
-                input.update(cx, |input, cx| input.set_content("", cx));
-            }
-        }
-        if action == "cancel" {
-            machine.open_pages.remove(&agent);
-        }
-        self.cloud_request(
-            revision,
-            CloudOperation::Agent {
-                task,
-                agent,
-                action: action.into(),
-                code,
-            },
-        );
-        cx.notify();
-    }
-
-    fn toggle_cloud_menu(&mut self, task: TaskId, cx: &mut Context<Self>) {
-        if self.cloud.menu == Some(task) {
-            self.cloud.menu = None;
-        } else {
-            self.cloud.menu = Some(task);
-            let machine = self.cloud.machines.entry(task).or_default();
-            machine.revision += 1;
-            let revision = machine.revision;
-            self.cloud_request(revision, CloudOperation::Agents(task));
-            for agent in ["claude", "codex"] {
-                let key = (task, agent.to_string());
-                let placeholder = self.text(T::CloudAgentPasteCode);
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    self.cloud.codes.entry(key)
-                {
-                    let input = PromptInput::build(cx, placeholder);
-                    let owner = cx.weak_entity();
-                    let changes = owner.clone();
-                    input.update(cx, |input, _| {
-                        input.set_on_change(move |_, _, cx| {
-                            let _ = changes.update(cx, |_, cx| cx.notify());
-                        });
-                        input.set_single_line(true);
-                        input.set_submit_on_plain_enter(true);
-                        input.set_on_submit(move |_, _, cx| {
-                            let owner = owner.clone();
-                            cx.defer(move |cx| {
-                                let _ = owner.update(cx, |shell, cx| {
-                                    shell.cloud_agent_action(task, agent.into(), "code", cx)
-                                });
+        for agent in ["claude", "codex"] {
+            let key = agent.to_string();
+            let placeholder = self.text(T::CloudAgentPasteCode);
+            if let std::collections::hash_map::Entry::Vacant(entry) = self.cloud.codes.entry(key) {
+                let input = PromptInput::build(cx, placeholder);
+                let owner = cx.weak_entity();
+                let changes = owner.clone();
+                input.update(cx, |input, _| {
+                    input.set_on_change(move |_, _, cx| {
+                        let _ = changes.update(cx, |_, cx| cx.notify());
+                    });
+                    input.set_single_line(true);
+                    input.set_submit_on_plain_enter(true);
+                    input.set_on_submit(move |_, _, cx| {
+                        let owner = owner.clone();
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |shell, cx| {
+                                shell.cloud_agent_action(agent, "code", cx)
                             });
                         });
                     });
-                    entry.insert(input);
-                }
+                });
+                entry.insert(input);
             }
         }
+
+        self.vm_request(CloudOperation::Vm, cx);
+    }
+
+    fn vm_request(&mut self, op: CloudOperation, cx: &mut Context<Self>) {
+        let vm = &mut self.cloud.vm;
+        if vm.pending {
+            vm.refresh_after |= matches!(op, CloudOperation::Vm);
+            return;
+        }
+        if !matches!(op, CloudOperation::Vm) {
+            vm.error = None;
+            vm.confirm = None;
+        }
+        vm.pending = true;
+        vm.generation += 1;
+        let generation = vm.generation;
+        self.cloud_request(generation, op);
         cx.notify();
+    }
+
+    fn cloud_agent_action(&mut self, agent: &'static str, action: &str, cx: &mut Context<Self>) {
+        if self.cloud.vm.pending {
+            return;
+        }
+        let input = self.cloud.codes.get(agent);
+        let code = if action == "code" {
+            let Some(code) = input
+                .map(|i| i.read(cx).content().trim().to_owned())
+                .filter(|c| !c.is_empty())
+            else {
+                return;
+            };
+            Some(code)
+        } else {
+            None
+        };
+        if let Some(input) = input {
+            input.update(cx, |input, cx| input.set_content("", cx));
+        }
+        self.cloud.vm.copied = None;
+        if action == "start" {
+            self.cloud.vm.open_pages.insert(agent.into());
+        } else {
+            self.cloud.vm.open_pages.remove(agent);
+        }
+        self.vm_request(
+            CloudOperation::Agent {
+                agent: agent.into(),
+                action: action.into(),
+                code,
+            },
+            cx,
+        );
     }
 
     pub(super) fn cloud_access_row(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -576,6 +608,8 @@ impl ChroShell {
             .id(id.into())
             .focusable()
             .tab_stop(true)
+            .flex_none()
+            .whitespace_nowrap()
             .h(px(crate::settings_view::SETTINGS_BUTTON_HEIGHT))
             .px(px(10.0))
             .flex()
@@ -585,6 +619,16 @@ impl ChroShell {
             .border_color(p::card_border())
             .text_size(px(crate::settings_view::SETTINGS_CONTROL_TEXT_SIZE))
             .font_weight(gpui::FontWeight::MEDIUM)
+            .when_some(
+                match key {
+                    T::CloudVmWake => Some("play"),
+                    T::CloudAgentCopyCode => Some("copy"),
+                    T::CloudAgentOpenPage => Some("external-link"),
+                    T::CloudOpenScreen => Some("monitor"),
+                    _ => None,
+                },
+                |button, name| button.gap(px(5.)).child(icon(name, 14., p::muted())),
+            )
             .child(self.text(key))
             .when(disabled, |button| button.opacity(0.5))
             .when(!disabled, |button| {
@@ -594,212 +638,6 @@ impl ChroShell {
                     .on_click(cx.surface_listener(move |shell, _, _, cx| action(shell, cx)))
             })
             .into_any_element()
-    }
-
-    fn move_cloud_session(
-        &mut self,
-        tab: TabId,
-        task: TaskId,
-        to: ExecutionLocation,
-        cx: &mut Context<Self>,
-    ) {
-        let running = self.session_turn_running(tab, task, cx);
-        let local_only = self.local_only_agent(tab, cx).is_some();
-        let Some(machine) = self.cloud.machines.get_mut(&task) else {
-            return;
-        };
-        match machine.begin_move(to, running, local_only) {
-            MoveStart::AlreadyThere => self.cloud.location_menu = None,
-            MoveStart::Refused => {}
-            MoveStart::Request(revision) => {
-                self.cloud_request(revision, CloudOperation::Move { task, location: to })
-            }
-        }
-        cx.notify();
-    }
-
-    /// Where a started session runs its next turn, and the move between this
-    /// computer and Cloud. The session's files and its agent's conversation
-    /// follow when that turn starts.
-    pub(super) fn cloud_session_location_control(
-        &self,
-        tab: TabId,
-        task: Option<TaskId>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if !self.feature_flag_enabled("cloud_sessions", true) {
-            return div().into_any_element();
-        }
-        let Some(task) = task else {
-            return div().into_any_element();
-        };
-        let Some((machine, location)) = self
-            .cloud
-            .machines
-            .get(&task)
-            .and_then(|machine| machine.location.map(|location| (machine, location)))
-        else {
-            return div().into_any_element();
-        };
-        let running = self.session_turn_running(tab, task, cx);
-        let local_only = self.local_only_agent(tab, cx);
-        let (icon_name, label) = match location {
-            ExecutionLocation::Cloud => ("cloud", T::CloudLocationCloud),
-            ExecutionLocation::Computer | ExecutionLocation::RemoteHost(_) => {
-                ("laptop", T::CloudLocationComputer)
-            }
-        };
-        let trigger = div()
-            .id(SharedString::from(format!("cloud-location-{task}")))
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .h(px(26.0))
-            .px(px(8.0))
-            .rounded(px(5.0))
-            .text_size(px(12.0))
-            .child(icon(icon_name, 14.0, p::muted()))
-            .child(self.text(label))
-            .when(running, |b| b.opacity(0.5))
-            .when(!running, |b| {
-                b.focusable()
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(p::hover()))
-                    .on_click(cx.surface_listener(move |shell, _, _, cx| {
-                        shell.cloud.location_menu =
-                            (shell.cloud.location_menu != Some(task)).then_some(task);
-                        shell.cloud.menu = None;
-                        cx.notify();
-                    }))
-            });
-        let mut control = div().relative().flex_none().child(trigger);
-        if self.cloud.location_menu != Some(task) || running {
-            return control.into_any_element();
-        }
-        let mut menu = div()
-            .id("cloud-location-menu")
-            .occlude()
-            .absolute()
-            .top(px(32.0))
-            .right_0()
-            .w(px(288.0))
-            .p(px(8.0))
-            .flex()
-            .flex_col()
-            .rounded(px(12.0))
-            .bg(p::card_bg())
-            .border_1()
-            .border_color(p::card_border())
-            .shadow_lg()
-            .on_mouse_down_out(cx.surface_listener(|shell, _event, _window, cx| {
-                shell.cloud.location_menu = None;
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .on_key_down(
-                cx.surface_listener(|shell, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        shell.cloud.location_menu = None;
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(
-                div()
-                    .px(px(8.0))
-                    .pb(px(4.0))
-                    .text_size(px(12.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(p::muted())
-                    .child(self.text(T::CloudWorkIn)),
-            );
-        for (value, key, row_icon, hint) in [
-            (
-                ExecutionLocation::Computer,
-                T::CloudLocationComputer,
-                "laptop",
-                None,
-            ),
-            (
-                ExecutionLocation::Cloud,
-                T::CloudLocationCloud,
-                "cloud",
-                Some(crate::cloud_sessions::cloud_option_hint(
-                    self.locale(),
-                    local_only,
-                )),
-            ),
-        ] {
-            let disabled = machine.moving.is_some()
-                || value == ExecutionLocation::Cloud && local_only.is_some();
-            let trailing = if machine.moving == Some(value) {
-                Some(crate::icons::spinner(14.0, p::muted()))
-            } else if location == value {
-                Some(icon("check", 14.0, p::text()).into_any_element())
-            } else {
-                None
-            };
-            menu = menu.child(
-                div()
-                    .id(SharedString::from(format!(
-                        "cloud-location-option-{value:?}"
-                    )))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(6.0))
-                    .text_size(px(13.0))
-                    .child(icon(row_icon, 16.0, p::muted()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .child(self.text(key))
-                            .when_some(hint, |column, hint| {
-                                column.child(
-                                    div().text_size(px(11.0)).text_color(p::muted()).child(hint),
-                                )
-                            }),
-                    )
-                    .when_some(trailing, |row, trailing| row.child(trailing))
-                    .when(disabled, |row| row.opacity(0.5))
-                    .when(!disabled, |row| {
-                        row.focusable()
-                            .tab_stop(true)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(p::hover()))
-                            .on_click(cx.surface_listener(move |shell, _, _, cx| {
-                                shell.move_cloud_session(tab, task, value, cx)
-                            }))
-                    }),
-            );
-        }
-        menu = menu.child(
-            div()
-                .px(px(8.0))
-                .pt(px(4.0))
-                .text_size(px(11.0))
-                .text_color(p::muted())
-                .child(self.text(T::CloudMoveHint)),
-        );
-        if let Some(error) = machine.move_error {
-            menu = menu.child(
-                div()
-                    .px(px(8.0))
-                    .pt(px(4.0))
-                    .text_size(px(12.0))
-                    .text_color(p::deleted())
-                    .child(self.text(error)),
-            );
-        }
-        control = control.child(gpui::deferred(menu).with_priority(50));
-        control.into_any_element()
     }
 
     fn choose_cloud_result(
@@ -818,6 +656,81 @@ impl ChroShell {
         };
         self.cloud_request(revision, CloudOperation::Resolve { task, run, choice });
         cx.notify();
+    }
+
+    /// The runtime attaches the guest job id only after the working files have
+    /// been sent and the agent has started. No estimated transfer counts.
+    fn cloud_startup(&self, task: TaskId, cx: &App) -> Option<AnyElement> {
+        use server_contract::CloudVmState;
+        if self.session_location(task) != Some(ExecutionLocation::Cloud) {
+            return None;
+        }
+        let run =
+            backend_protocol::latest_run(self.sessions.read(cx).task_runs().get(&task)?.runs())?;
+        if !matches!(
+            run.status,
+            backend_protocol::RunStatus::Running | backend_protocol::RunStatus::Pending
+        ) || run.executor_job_id.is_some()
+        {
+            return None;
+        }
+        let state = self.cloud.vm.view.as_ref()?.state;
+        let ready = state == CloudVmState::Ready;
+        if !ready
+            && !matches!(
+                state,
+                CloudVmState::Starting | CloudVmState::Sleeping | CloudVmState::None
+            )
+        {
+            return None;
+        }
+        let elapsed = self.now_millis().saturating_sub(
+            run.started_at
+                .unwrap_or(run.created_at)
+                .timestamp_millis()
+                .max(0) as u64,
+        ) / 1000;
+        let step = |key, complete, active| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .text_color(p::muted())
+                .child(if complete {
+                    icon("check", 14., p::emerald()).into_any_element()
+                } else if active {
+                    crate::icons::spinner(14., p::muted())
+                } else {
+                    icon("circle", 14., p::quiet_text()).into_any_element()
+                })
+                .child(self.text(key))
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .p(px(12.))
+                .text_size(px(13.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon("cloud", 16., p::muted()))
+                        .child(div().flex_1().child(self.text(T::CloudVmSync)))
+                        .child(
+                            div().text_color(p::muted()).child(
+                                self.text(T::CloudVmSeconds)
+                                    .replace("{count}", &elapsed.to_string()),
+                            ),
+                        ),
+                )
+                .child(step(T::CloudVmBoot, ready, !ready))
+                .child(step(T::CloudVmTransfer, false, ready))
+                .child(step(T::CloudVmLaunch, false, false))
+                .into_any_element(),
+        )
     }
 
     /// A cloud turn's result kept aside because the session's files changed
@@ -847,7 +760,9 @@ impl ChroShell {
                 .text_size(px(13.0))
         };
         match notice.view() {
-            NoticeView::Hidden => div().into_any_element(),
+            NoticeView::Hidden => self
+                .cloud_startup(task, cx)
+                .unwrap_or_else(|| div().into_any_element()),
             NoticeView::Conflicts(paths) => card()
                 .gap(px(4.0))
                 .child(
@@ -863,18 +778,34 @@ impl ChroShell {
                         .text_size(px(12.0))
                         .child(format!("• {path}"))
                 }))
-                .child(div().flex().child(self.cloud_button(
-                    "cloud-result-dismiss",
-                    T::CloudResultDismiss,
-                    false,
-                    cx,
-                    move |shell, cx| {
-                        if let Some(notice) = shell.cloud.notices.get_mut(&task) {
-                            notice.dismiss_conflicts();
-                        }
-                        cx.notify();
-                    },
-                )))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .when_some(paths.first().cloned(), |row, path| {
+                            row.child(self.cloud_button(
+                                "cloud-result-open",
+                                T::CloudVmOpenConflicts,
+                                false,
+                                cx,
+                                move |shell, cx| {
+                                    shell.open_conversation_file_path(path.clone(), None, cx)
+                                },
+                            ))
+                        })
+                        .child(self.cloud_button(
+                            "cloud-result-dismiss",
+                            T::CloudResultDismiss,
+                            false,
+                            cx,
+                            move |shell, cx| {
+                                if let Some(notice) = shell.cloud.notices.get_mut(&task) {
+                                    notice.dismiss_conflicts();
+                                }
+                                cx.notify();
+                            },
+                        )),
+                )
                 .into_any_element(),
             NoticeView::Waiting { busy, error } => {
                 let mut choices = div().flex().flex_col().gap(px(6.0));
@@ -899,16 +830,33 @@ impl ChroShell {
                             .border_1()
                             .border_color(p::card_border())
                             .bg(p::card_bg())
+                            .when(busy != Some(choice), |row| {
+                                row.child(icon(
+                                    match choice {
+                                        CloudResultChoice::Merge => "git-merge",
+                                        CloudResultChoice::Replace => "arrow-down-up",
+                                        CloudResultChoice::Keep => "laptop",
+                                    },
+                                    16.,
+                                    p::muted(),
+                                ))
+                            })
                             .when(busy == Some(choice), |row| {
                                 row.child(crate::icons::spinner(14.0, p::muted()))
                             })
                             .child(
-                                div().flex().flex_col().child(self.text(label)).child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(p::muted())
-                                        .child(self.text(hint)),
-                                ),
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .child(self.text(label))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(p::muted())
+                                            .child(self.text(hint)),
+                                    ),
                             )
                             .when(disabled, |row| row.opacity(0.5))
                             .when(!disabled, |row| {
@@ -934,6 +882,8 @@ impl ChroShell {
                                 div()
                                     .flex()
                                     .flex_col()
+                                    .flex_1()
+                                    .min_w_0()
                                     .child(
                                         div()
                                             .font_weight(gpui::FontWeight::MEDIUM)
@@ -947,244 +897,17 @@ impl ChroShell {
                             ),
                     )
                     .child(choices)
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p::muted())
+                            .child(self.text(T::CloudVmPreserve)),
+                    )
                     .when_some(error, |card, error| {
                         card.child(div().text_color(p::deleted()).child(self.text(error)))
                     })
                     .into_any_element()
             }
         }
-    }
-
-    pub(super) fn cloud_machine_control(
-        &self,
-        task: Option<TaskId>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if !self.feature_flag_enabled("cloud_sessions", true) {
-            return div().into_any_element();
-        }
-        let Some(task) = task else {
-            return div().into_any_element();
-        };
-        let Some(machine) = self.cloud.machines.get(&task).filter(|m| m.cloud()) else {
-            return div().into_any_element();
-        };
-        let mut control = div().relative().flex_none().child(
-            div()
-                .id(SharedString::from(format!("cloud-machine-{task}")))
-                .focusable()
-                .tab_stop(true)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(p::card_border())
-                .px(px(8.0))
-                .py(px(4.0))
-                .text_size(px(12.0))
-                .child(icon("cloud", 14.0, p::muted()))
-                .child(self.text(T::CloudMachine))
-                .when(machine.needs_sign_in(), |b| {
-                    b.child(div().size(px(6.0)).rounded_full().bg(gpui::rgb(0xf59e0b)))
-                })
-                .on_click(
-                    cx.surface_listener(move |shell, _, _, cx| shell.toggle_cloud_menu(task, cx)),
-                ),
-        );
-        if self.cloud.menu != Some(task) {
-            return control.into_any_element();
-        }
-        let mut menu = div()
-            .id("cloud-machine-menu")
-            .occlude()
-            .absolute()
-            .top(px(32.0))
-            .right_0()
-            .w(px(320.0))
-            .max_h(px(580.0))
-            .overflow_y_scroll()
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .rounded(px(12.0))
-            .bg(p::card_bg())
-            .border_1()
-            .border_color(p::card_border())
-            .shadow_lg()
-            .text_size(px(12.0))
-            .on_mouse_down_out(cx.surface_listener(|shell, _event, _window, cx| {
-                shell.cloud.menu = None;
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .on_key_down(
-                cx.surface_listener(|shell, event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        shell.cloud.menu = None;
-                        window.prevent_default();
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                }),
-            )
-            .child(
-                div()
-                    .text_color(p::muted())
-                    .child(self.text(T::CloudAgentsTitle)),
-            );
-        for (agent, label) in [("claude", "Claude Code"), ("codex", "Codex")] {
-            let status = machine
-                .agents
-                .as_ref()
-                .and_then(|a| a.iter().find(|a| a.agent == agent));
-            let flow = status.and_then(|a| a.flow.as_ref());
-            let progressing = flow.is_some_and(|f| f.in_progress());
-            let signed_in = status.is_some_and(|a| a.signed_in);
-            let mut section = div().flex().flex_col().gap(px(6.0));
-            let mut heading = div().flex().items_center().justify_between().child(label);
-            if progressing {
-                heading = heading.child(self.cloud_button(
-                    format!("cloud-agent-cancel-{agent}"),
-                    T::CancelButtonLabel,
-                    false,
-                    cx,
-                    move |shell, cx| shell.cloud_agent_action(task, agent.into(), "cancel", cx),
-                ));
-            } else if signed_in {
-                heading = heading.child(self.text(T::CloudAgentSignedIn));
-            } else {
-                heading = heading.child(self.cloud_button(
-                    format!("cloud-agent-start-{agent}"),
-                    if flow.is_some_and(|f| f.phase == "failed") {
-                        T::CloudAgentTryAgain
-                    } else {
-                        T::CloudAgentSignIn
-                    },
-                    false,
-                    cx,
-                    move |shell, cx| shell.cloud_agent_action(task, agent.into(), "start", cx),
-                ));
-            }
-            section = section.child(heading);
-            if !signed_in && !progressing && flow.is_none_or(|f| f.phase != "failed") {
-                section = section.child(div().text_color(p::muted()).child(self.text(
-                    if machine.agents.is_some() {
-                        T::CloudAgentNotSignedIn
-                    } else {
-                        T::CloudAgentUnknown
-                    },
-                )));
-            }
-            if let Some(flow) = flow {
-                match flow.phase.as_str() {
-                    "starting" => section = section.child(self.text(T::CloudAgentStarting)),
-                    "verifying" => section = section.child(self.text(T::CloudAgentVerifying)),
-                    "failed" => {
-                        let error = flow.error.as_deref().unwrap_or("");
-                        let error = if error.contains("did not accept that code") {
-                            self.text(T::CloudAgentCodeRejected)
-                        } else if error.contains("timed out") {
-                            self.text(T::CloudAgentTimedOut)
-                        } else {
-                            error
-                        };
-                        section =
-                            section.child(div().text_color(p::deleted()).child(error.to_owned()));
-                    }
-                    "waiting" => {
-                        if let Some(prompt) = &flow.prompt {
-                            let url = prompt.url.clone();
-                            section = section.child(self.cloud_button(
-                                format!("cloud-agent-page-{agent}"),
-                                T::CloudAgentOpenPage,
-                                false,
-                                cx,
-                                move |shell, cx| shell.open_external_url(&url, cx),
-                            ));
-                            if let Some(code) = &prompt.user_code {
-                                let copy = code.clone();
-                                section = section.child(self.text(T::CloudAgentEnterCode)).child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(code.clone())
-                                        .child(self.cloud_button(
-                                            format!("cloud-agent-copy-{agent}"),
-                                            T::CloudAgentCopyCode,
-                                            false,
-                                            cx,
-                                            move |_, cx| {
-                                                cx.write_to_clipboard(
-                                                    gpui::ClipboardItem::new_string(copy.clone()),
-                                                )
-                                            },
-                                        )),
-                                );
-                            }
-                            if prompt.needs_code {
-                                if let Some(input) = self.cloud.codes.get(&(task, agent.into())) {
-                                    section = section
-                                        .child(
-                                            input_chrome(input, cx)
-                                                .p(px(6.0))
-                                                .border_1()
-                                                .border_color(p::card_border())
-                                                .child(input.clone()),
-                                        )
-                                        .child(self.cloud_button(
-                                            format!("cloud-agent-code-{agent}"),
-                                            T::CloudAgentSubmitCode,
-                                            input.read(cx).content().trim().is_empty(),
-                                            cx,
-                                            move |shell, cx| {
-                                                shell.cloud_agent_action(
-                                                    task,
-                                                    agent.into(),
-                                                    "code",
-                                                    cx,
-                                                )
-                                            },
-                                        ));
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            menu = menu.child(section);
-        }
-        if let Some(error) = &machine.error {
-            menu = menu.child(div().text_color(p::deleted()).child(
-                crate::cloud_sessions::message_key(error).map_or_else(
-                    || self.text(T::CloudErrorConnection).to_string(),
-                    |key| self.text(key).into(),
-                ),
-            ));
-        }
-        menu = menu.child(self.cloud_button(
-            "cloud-screen",
-            if machine.opening_screen {
-                T::CloudOpeningScreen
-            } else {
-                T::CloudOpenScreen
-            },
-            machine.opening_screen,
-            cx,
-            move |shell, cx| {
-                if let Some(machine) = shell.cloud.machines.get_mut(&task) {
-                    machine.opening_screen = true;
-                    machine.error = None;
-                }
-                shell.cloud_request(0, CloudOperation::Screen(task));
-                cx.notify();
-            },
-        ));
-        control = control.child(gpui::deferred(menu).with_priority(50));
-        control.into_any_element()
     }
 }

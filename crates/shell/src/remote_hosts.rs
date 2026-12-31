@@ -1,4 +1,4 @@
-//! Remote hosts as the desktop shows them: the registry Settings › 接続
+//! Remote hosts as the desktop shows them: the registry Settings › Cloud・接続先
 //! edits, the rows the location picker offers, the connection notice of a
 //! turn running on a host, and the edit dialog's validation. Keys are sent
 //! once and never held here after the request is built.
@@ -96,6 +96,8 @@ impl RemoteHostRegistry {
     /// probe that could not be asked reads as offline.
     pub fn apply_check(&mut self, id: RemoteHostId, result: Result<RemoteHostProbe, String>) {
         self.checking.remove(&id);
+        // A list requested before this result may still carry the old status.
+        self.revision += 1;
         let probe = result.unwrap_or(RemoteHostProbe {
             status: RemoteHostStatus::Offline,
             environment: None,
@@ -162,35 +164,41 @@ impl LocationLabel {
     }
 }
 
-/// The muted note at a row's right edge.
+/// Only rows that cannot be selected need an explanation or an action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocationNote {
-    /// A host whose latest probe found it not ready: offline, refusing the
-    /// key, or running a Hermes that needs an update.
-    Unavailable(RemoteHostStatus),
-    /// The tab's agent runs only on this computer (Cloud row).
+    Unavailable,
     ComputerOnly(&'static str),
-    /// A connected SSH host: the agent a session there runs.
-    Agent(SshAgent),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocationOption {
     pub location: ExecutionLocation,
     pub label: LocationLabel,
-    /// How chro reaches the row's host; `None` for this computer and Cloud.
-    pub protocol: Option<RemoteHostProtocol>,
     pub note: Option<LocationNote>,
+    /// Also used to validate the submission target after a host goes offline.
     pub disabled: bool,
 }
 
 impl LocationOption {
-    /// The row's shown name: a host is prefixed with its protocol.
-    pub fn text(&self, locale: Locale) -> String {
-        match (&self.label, self.protocol) {
-            (LocationLabel::Host(name), Some(protocol)) => host_title(protocol, name),
-            (label, _) => label.text(locale),
+    fn new(location: ExecutionLocation, label: LocationLabel, note: Option<LocationNote>) -> Self {
+        Self {
+            location,
+            label,
+            note,
+            disabled: note.is_some(),
         }
+    }
+
+    pub fn tooltip(&self, locale: Locale) -> Option<String> {
+        let LocationNote::ComputerOnly(agent) = self.note? else {
+            return None;
+        };
+        Some(
+            locale
+                .original_text(T::CloudLocalOnlyTooltip)
+                .replace("{agent}", agent),
+        )
     }
 }
 
@@ -200,11 +208,6 @@ pub fn protocol_label(protocol: RemoteHostProtocol) -> &'static str {
         RemoteHostProtocol::Ssh => "SSH",
         RemoteHostProtocol::HermesApi => "Hermes",
     }
-}
-
-/// "SSH · spark", "Hermes · ops-box".
-pub fn host_title(protocol: RemoteHostProtocol, name: &str) -> String {
-    format!("{} · {name}", protocol_label(protocol))
 }
 
 /// The agent an SSH host runs; `None` for a Hermes API host.
@@ -240,21 +243,17 @@ pub fn location_options(
     local_only_agent: Option<&'static str>,
     hosts: &[RemoteHostDetails],
 ) -> Vec<LocationOption> {
-    let mut options = vec![LocationOption {
-        location: ExecutionLocation::Computer,
-        label: LocationLabel::Computer,
-        protocol: None,
-        note: None,
-        disabled: false,
-    }];
+    let mut options = vec![LocationOption::new(
+        ExecutionLocation::Computer,
+        LocationLabel::Computer,
+        None,
+    )];
     if cloud_available {
-        options.push(LocationOption {
-            location: ExecutionLocation::Cloud,
-            label: LocationLabel::Cloud,
-            protocol: None,
-            note: local_only_agent.map(LocationNote::ComputerOnly),
-            disabled: local_only_agent.is_some(),
-        });
+        options.push(LocationOption::new(
+            ExecutionLocation::Cloud,
+            LocationLabel::Cloud,
+            local_only_agent.map(LocationNote::ComputerOnly),
+        ));
     }
     options.extend(
         hosts
@@ -262,18 +261,12 @@ pub fn location_options(
             .filter(|details| details.host.enabled)
             .map(|details| {
                 let host = &details.host;
-                let note = if host.status == RemoteHostStatus::Connected {
-                    host_agent(details).map(LocationNote::Agent)
-                } else {
-                    Some(LocationNote::Unavailable(host.status))
-                };
-                LocationOption {
-                    location: ExecutionLocation::RemoteHost(host.id),
-                    label: LocationLabel::Host(host.name.clone()),
-                    protocol: Some(host.protocol),
-                    note,
-                    disabled: false,
-                }
+                LocationOption::new(
+                    ExecutionLocation::RemoteHost(host.id),
+                    LocationLabel::Host(host.name.clone()),
+                    (host.status != RemoteHostStatus::Connected)
+                        .then_some(LocationNote::Unavailable),
+                )
             }),
     );
     options
@@ -291,29 +284,23 @@ pub fn filter_options(
     }
     options
         .into_iter()
-        .filter(|option| option.text(locale).to_lowercase().contains(&query))
+        .filter(|option| option.label.text(locale).to_lowercase().contains(&query))
         .collect()
 }
 
 /// What choosing a picker row does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LocationChoice {
-    pub location: ExecutionLocation,
-    /// Probe the host again: it was offline when chosen.
-    pub recheck: Option<RemoteHostId>,
+pub enum LocationChoice {
+    Select(ExecutionLocation),
+    Check(RemoteHostId),
 }
 
 pub fn choose_location(option: &LocationOption) -> Option<LocationChoice> {
-    if option.disabled {
-        return None;
+    match option.note {
+        None => Some(LocationChoice::Select(option.location)),
+        Some(LocationNote::Unavailable) => option.location.remote_host().map(LocationChoice::Check),
+        Some(LocationNote::ComputerOnly(_)) => None,
     }
-    Some(LocationChoice {
-        location: option.location,
-        recheck: option
-            .location
-            .remote_host()
-            .filter(|_| matches!(option.note, Some(LocationNote::Unavailable(_)))),
-    })
 }
 
 /// A location that runs one agent only: a host runs its Hermes agent.
@@ -338,23 +325,6 @@ pub fn location_label(location: ExecutionLocation, registry: &RemoteHostRegistry
                 .map(|details| details.host.name.clone())
                 .unwrap_or_else(|| id.to_string().chars().take(8).collect()),
         ),
-    }
-}
-
-/// A location chip's text: a known host is prefixed with its protocol
-/// ("SSH · spark"); a host missing from the registry shows its short id.
-pub fn location_text(
-    location: ExecutionLocation,
-    registry: &RemoteHostRegistry,
-    locale: Locale,
-) -> String {
-    match location
-        .remote_host()
-        .and_then(|id| registry.host(id))
-        .map(|details| &details.host)
-    {
-        Some(host) => host_title(host.protocol, &host.name),
-        None => location_label(location, registry).text(locale),
     }
 }
 
@@ -595,7 +565,7 @@ impl RemoteTurnNotice {
 }
 
 // ---------------------------------------------------------------------------
-// Settings › 接続
+// Settings › Cloud・接続先
 // ---------------------------------------------------------------------------
 
 /// The dot colour of a host row.
@@ -620,7 +590,7 @@ pub fn status_text(locale: Locale, status: RemoteHostStatus) -> Option<&'static 
 
 /// What a host's status reads as, connected included.
 pub fn state_text(locale: Locale, status: RemoteHostStatus) -> &'static str {
-    status_text(locale, status).unwrap_or_else(|| localized(locale, "接続中", "Connected"))
+    status_text(locale, status).unwrap_or_else(|| locale.original_text(T::RemoteHostConnected))
 }
 
 /// The address a person typed or reads: an SSH destination without its
@@ -637,7 +607,7 @@ pub fn display_address(protocol: RemoteHostProtocol, base_url: &str) -> String {
 
 /// A host row's small status line: the state, where the host is, what its
 /// latest SSH probe found and the agent it runs, e.g.
-/// "接続中 · spark · macOS arm64 · Codex".
+/// "接続済み · spark · macOS arm64 · Codex".
 pub fn host_summary(locale: Locale, details: &RemoteHostDetails) -> (StatusTone, String) {
     let host = &details.host;
     let tone = match host.status {
@@ -664,6 +634,55 @@ pub fn host_summary(locale: Locale, details: &RemoteHostDetails) -> (StatusTone,
         parts.push(agent_label(agent).to_string());
     }
     (tone, parts.join(" · "))
+}
+
+/// Successful SSH probes enforce host key checking and enter the working
+/// directory. They report tool availability, not versions or write access.
+pub fn probe_details(locale: Locale, details: &RemoteHostDetails) -> Vec<String> {
+    let host = &details.host;
+    let status = state_text(locale, host.status);
+    if host.protocol != RemoteHostProtocol::Ssh {
+        return vec![format!("{} · {status}", protocol_label(host.protocol))];
+    }
+    let mut lines = vec![format!(
+        "{} · {status}",
+        locale.original_text(T::RemoteHostSshConnection)
+    )];
+    if host.status != RemoteHostStatus::Connected {
+        return lines;
+    }
+    let Some(env) = &details.environment else {
+        return lines;
+    };
+    lines.push(locale.original_text(T::RemoteHostKnownHosts).into());
+    let tools = [
+        ("git", env.git),
+        ("claude", env.claude),
+        ("codex", env.codex),
+        ("python3", env.python3),
+    ]
+    .into_iter()
+    .filter_map(|(tool, found)| found.then_some(tool))
+    .collect::<Vec<_>>();
+    let tools = if tools.is_empty() {
+        locale.original_text(T::RemoteHostNoTools).to_owned()
+    } else {
+        tools.join(" · ")
+    };
+    lines.push(format!(
+        "{} · {tools}",
+        locale.original_text(T::RemoteHostTools)
+    ));
+    let directory = details
+        .ssh
+        .as_ref()
+        .and_then(|ssh| ssh.remote_dir.as_deref())
+        .unwrap_or("~");
+    lines.push(format!(
+        "{} · {directory}",
+        locale.original_text(T::RemoteHostDirectory)
+    ));
+    lines
 }
 
 /// The add/edit dialog's fields. The key field is write-only: an edited
@@ -1002,7 +1021,7 @@ mod tests {
     fn labels(options: &[LocationOption]) -> Vec<(String, Option<LocationNote>, bool)> {
         options
             .iter()
-            .map(|option| (option.text(Locale::Ja), option.note, option.disabled))
+            .map(|option| (option.label.text(Locale::Ja), option.note, option.disabled))
             .collect()
     }
 
@@ -1021,105 +1040,135 @@ mod tests {
         assert_eq!(
             labels(&location_options(true, None, &[])),
             [
-                ("このコンピュータ".into(), None, false),
-                ("クラウド".into(), None, false),
+                ("この Mac".into(), None, false),
+                ("Cloud".into(), None, false),
             ]
         );
         assert_eq!(
             labels(&location_options(false, None, &[])),
-            [("このコンピュータ".into(), None, false)]
+            [("この Mac".into(), None, false)]
         );
     }
 
     #[test]
-    fn the_picker_lists_enabled_hosts_by_protocol_and_marks_only_unreachable_ones() {
+    fn the_picker_shows_only_names_for_connected_hosts_and_omits_disabled_hosts() {
         let hosts = [
             host(1, "build-01", RemoteHostStatus::Connected, true),
-            host(2, "staging-02", RemoteHostStatus::Offline, true),
-            host(3, "ops-bot", RemoteHostStatus::NeedsAuth, true),
-            host(4, "retired", RemoteHostStatus::Connected, false),
-            ssh_host(5, "spark", "spark", SshAgent::Claude),
+            host(2, "retired", RemoteHostStatus::Connected, false),
+            ssh_host(3, "dev-ubuntu", "spark", SshAgent::Claude),
+            ssh_host(4, "gpu", "gpu", SshAgent::Codex),
         ];
         let options = location_options(true, None, &hosts);
         assert_eq!(
             labels(&options),
             [
-                ("このコンピュータ".into(), None, false),
-                ("クラウド".into(), None, false),
-                ("Hermes · build-01".into(), None, false),
-                (
-                    "Hermes · staging-02".into(),
-                    Some(LocationNote::Unavailable(RemoteHostStatus::Offline)),
-                    false
-                ),
-                (
-                    "Hermes · ops-bot".into(),
-                    Some(LocationNote::Unavailable(RemoteHostStatus::NeedsAuth)),
-                    false
-                ),
-                (
-                    "SSH · spark".into(),
-                    Some(LocationNote::Agent(SshAgent::Claude)),
-                    false
-                ),
+                ("この Mac".into(), None, false),
+                ("Cloud".into(), None, false),
+                ("build-01".into(), None, false),
+                ("dev-ubuntu".into(), None, false),
+                ("gpu".into(), None, false),
             ]
         );
-        assert_eq!(options[2].label.icon(), "server");
         assert_eq!(
-            options[2].location,
-            ExecutionLocation::RemoteHost(hosts[0].host.id)
-        );
-        assert_eq!(options[5].protocol, Some(RemoteHostProtocol::Ssh));
-    }
-
-    #[test]
-    fn choosing_an_offline_host_probes_it_again_and_a_connected_one_does_not() {
-        let hosts = [
-            host(1, "build-01", RemoteHostStatus::Connected, true),
-            host(2, "staging-02", RemoteHostStatus::Offline, true),
-        ];
-        let options = location_options(false, None, &hosts);
-        assert_eq!(
-            choose_location(&options[1]),
-            Some(LocationChoice {
-                location: ExecutionLocation::RemoteHost(hosts[0].host.id),
-                recheck: None,
-            })
+            options
+                .iter()
+                .map(|row| row.label.icon())
+                .collect::<Vec<_>>(),
+            ["laptop", "cloud", "server", "server", "server"]
         );
         assert_eq!(
-            choose_location(&options[2]),
-            Some(LocationChoice {
-                location: ExecutionLocation::RemoteHost(hosts[1].host.id),
-                recheck: Some(hosts[1].host.id),
-            })
+            choose_location(&options[3]),
+            Some(LocationChoice::Select(ExecutionLocation::RemoteHost(
+                hosts[2].host.id
+            )))
         );
     }
 
     #[test]
-    fn cloud_is_refused_with_a_note_while_the_agent_runs_only_here() {
-        let options = location_options(true, Some("Pi"), &[]);
-        assert_eq!(options[1].note, Some(LocationNote::ComputerOnly("Pi")));
-        assert!(options[1].disabled);
-        assert_eq!(choose_location(&options[1]), None);
+    fn unavailable_hosts_only_offer_a_check_until_connected() {
+        for status in [
+            RemoteHostStatus::Offline,
+            RemoteHostStatus::NeedsAuth,
+            RemoteHostStatus::NeedsUpdate,
+        ] {
+            let mut registry = RemoteHostRegistry::default();
+            let details = host(1, "build-box", status, true);
+            let id = details.host.id;
+            registry.apply_saved(details);
+            let options = location_options(false, None, registry.hosts());
+            assert!(options[1].disabled);
+            assert_eq!(
+                choose_location(&options[1]),
+                Some(LocationChoice::Check(id))
+            );
+            let pending_list = registry.begin_load();
+            let stale_hosts = registry.hosts().to_vec();
+            assert!(registry.begin_check(id));
+            assert!(!registry.begin_check(id));
+            registry.apply_check(
+                id,
+                Ok(RemoteHostProbe {
+                    status: RemoteHostStatus::Connected,
+                    environment: None,
+                }),
+            );
+            assert!(!registry.apply_list(pending_list, Ok(stale_hosts)));
+            let options = location_options(false, None, registry.hosts());
+            assert!(!options[1].disabled);
+            assert_eq!(
+                choose_location(&options[1]),
+                Some(LocationChoice::Select(ExecutionLocation::RemoteHost(id)))
+            );
+        }
     }
 
     #[test]
-    fn the_search_field_narrows_rows_by_their_shown_name() {
+    fn cloud_explains_local_only_agents_in_a_tooltip() {
+        for executor in [
+            BaseCodingAgent::Antigravity,
+            BaseCodingAgent::Gemini,
+            BaseCodingAgent::Grok,
+            BaseCodingAgent::Hermes,
+        ] {
+            assert!(!crate::runtime_options::runs_in_cloud(executor));
+            let agent = executor.label();
+            let options = location_options(true, Some(agent), &[]);
+            assert_eq!(options[0].tooltip(Locale::Ja), None);
+            assert!(options[1].disabled);
+            assert_eq!(choose_location(&options[1]), None);
+            assert_eq!(
+                options[1].tooltip(Locale::Ja),
+                Some(format!("{agent} はこの Mac のみ対応"))
+            );
+            assert_eq!(
+                options[1].tooltip(Locale::En),
+                Some(format!("{agent} runs on this Mac only"))
+            );
+        }
+    }
+
+    #[test]
+    fn search_matches_only_the_displayed_name() {
         let hosts = [
             host(1, "build-01", RemoteHostStatus::Connected, true),
             host(2, "staging-02", RemoteHostStatus::Offline, true),
             ssh_host(3, "spark", "spark", SshAgent::Codex),
         ];
-        let options = filter_options(location_options(true, None, &hosts), "BUILD", Locale::En);
-        assert_eq!(labels(&options).len(), 1);
-        assert_eq!(options[0].label, LocationLabel::Host("build-01".into()));
-        assert_eq!(
-            filter_options(location_options(true, None, &hosts), "クラ", Locale::Ja).len(),
-            1
-        );
-        let ssh = filter_options(location_options(true, None, &hosts), "ssh", Locale::Ja);
-        assert_eq!(ssh.len(), 1);
-        assert_eq!(ssh[0].label, LocationLabel::Host("spark".into()));
+        let options = location_options(true, None, &hosts);
+        for (query, expected) in [
+            (" BUILD ", "build-01"),
+            ("stag", "staging-02"),
+            ("clou", "Cloud"),
+            ("この", "この Mac"),
+        ] {
+            let filtered = filter_options(options.clone(), query, Locale::Ja);
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].label.text(Locale::Ja), expected);
+        }
+        for query in ["ssh", "Hermes", "Codex"] {
+            assert!(filter_options(options.clone(), query, Locale::En).is_empty());
+        }
+        assert_eq!(filter_options(options.clone(), " ", Locale::En), options);
     }
 
     #[test]
@@ -1155,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    fn the_header_chip_names_the_host_with_its_protocol_or_its_short_id_when_it_is_gone() {
+    fn chips_show_the_host_name_or_its_short_id_when_it_is_gone() {
         let mut registry = RemoteHostRegistry::default();
         let revision = registry.begin_load();
         let build = host(1, "build-01", RemoteHostStatus::Connected, true);
@@ -1166,25 +1215,14 @@ mod tests {
             LocationLabel::Host("build-01".into())
         );
         assert_eq!(
-            location_text(
-                ExecutionLocation::RemoteHost(spark.host.id),
-                &registry,
-                Locale::Ja
-            ),
-            "SSH · spark"
+            location_label(ExecutionLocation::RemoteHost(spark.host.id), &registry)
+                .text(Locale::Ja),
+            "spark"
         );
         registry.apply_removed(build.host.id);
         assert_eq!(
             location_label(ExecutionLocation::RemoteHost(build.host.id), &registry),
             LocationLabel::Host("00000000".into())
-        );
-        assert_eq!(
-            location_text(
-                ExecutionLocation::RemoteHost(build.host.id),
-                &registry,
-                Locale::En
-            ),
-            "00000000"
         );
         assert_eq!(
             location_label(ExecutionLocation::Cloud, &registry),
@@ -1422,7 +1460,7 @@ mod tests {
             [
                 (
                     StatusTone::Connected,
-                    "接続中 · http://100.64.0.1:8642".to_string()
+                    "接続済み · http://100.64.0.1:8642".to_string()
                 ),
                 (
                     StatusTone::Offline,
@@ -1438,7 +1476,7 @@ mod tests {
                 ),
                 (
                     StatusTone::Connected,
-                    "接続中 · alice@air.local:2222 · macOS arm64 · Codex".to_string()
+                    "接続済み · alice@air.local:2222 · macOS arm64 · Codex".to_string()
                 ),
             ]
         );
@@ -1455,6 +1493,25 @@ mod tests {
         );
         assert_eq!(protocol_label(RemoteHostProtocol::Ssh), "SSH");
         assert_eq!(protocol_label(RemoteHostProtocol::HermesApi), "Hermes");
+    }
+
+    #[test]
+    fn ssh_details_show_only_results_of_a_successful_probe() {
+        let mut host = ssh_host(1, "dev-ubuntu", "dev-ubuntu", SshAgent::Codex);
+        assert_eq!(
+            probe_details(Locale::Ja, &host),
+            [
+                "SSH 接続 · 接続済み",
+                "ホスト鍵が known_hosts と一致",
+                "ツール · git · codex · python3",
+                "作業ディレクトリ · ~/work",
+            ]
+        );
+        host.host.status = RemoteHostStatus::Offline;
+        assert_eq!(
+            probe_details(Locale::En, &host),
+            ["SSH connection · Offline"]
+        );
     }
 
     #[test]
@@ -1666,7 +1723,7 @@ mod tests {
         );
         assert_eq!(
             state_text(Locale::Ja, RemoteHostStatus::Connected),
-            "接続中"
+            "接続済み"
         );
         assert_eq!(state_text(Locale::En, RemoteHostStatus::Offline), "Offline");
     }

@@ -656,7 +656,7 @@ pub fn local_cursor(window: &Window, global: (f32, f32)) -> Option<(f32, f32)> {
 pub fn sample() -> Option<Sample> {
     with_x(|x| {
         let pointer = x.pointer()?;
-        let (key_downs, _escape) = x.advance_keys()?;
+        let (key_downs, escape) = x.advance_keys()?;
         let mask = pointer.mask;
         Some(Sample {
             cursor: (
@@ -671,9 +671,7 @@ pub fn sample() -> Option<Sample> {
                 key_downs,
             },
             button: mask.contains(KeyButMask::BUTTON1),
-            // The pointer query carries modifiers only; nothing on Linux
-            // reads Escape from the sample (the region picker is macOS's).
-            escape: false,
+            escape,
         })
     })
     .flatten()

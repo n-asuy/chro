@@ -1870,16 +1870,7 @@ impl ChroShell {
                 None => div().flex_1().into_any_element(),
             })
             .child(self.automation_schedule_chip(task_id, cx))
-            .map(
-                |header| match self.remote_host_header_chip(tab.id, task_id, cx) {
-                    // A session on a remote host never moves: its host takes
-                    // the place of the location controls.
-                    Some(host) => header.child(host),
-                    None => header
-                        .child(self.cloud_session_location_control(tab.id, task_id, cx))
-                        .child(self.cloud_machine_control(task_id, cx)),
-                },
-            )
+            .children(self.remote_host_header_chip(tab.id, task_id, cx))
             .when_some(task_id, |header, task_id| {
                 header.child(self.session_header_menu_button(tab.id, task_id, cx))
             })

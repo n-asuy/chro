@@ -1006,6 +1006,7 @@ mod tests {
         );
         let mut controls = vec![
             "settings.section:general",
+            "settings.section:cloud-locations",
             "settings.section:connections",
             "settings.section:developer",
             "settings.background:show-in-menu-bar",
@@ -1046,12 +1047,12 @@ mod tests {
     }
 
     #[gpui::test]
-    fn connections_switches_where_sessions_run(cx: &mut gpui::TestAppContext) {
+    fn cloud_locations_switches_where_sessions_run(cx: &mut gpui::TestAppContext) {
         let (shell, mut cx, clock) = window(cx);
         attach(&shell, preview(PreviewScenario::Resident, &clock), &mut cx);
         open_section(
             &shell,
-            crate::settings_view::SettingsSection::Connections,
+            crate::settings_view::SettingsSection::CloudLocations,
             &mut cx,
         );
         assert_laid_out(&shell, &["settings.run-location:menu"], &mut cx);

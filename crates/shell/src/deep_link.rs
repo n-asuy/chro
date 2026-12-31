@@ -170,6 +170,12 @@ mod tests {
                 DeepLinkTarget::Settings(Some(section))
             );
         }
+        for alias in ["cloud", "locations"] {
+            assert_eq!(
+                parse(&format!("chro://settings/{alias}")).unwrap(),
+                DeepLinkTarget::Settings(Some(SettingsSection::CloudLocations))
+            );
+        }
         assert!(parse("chro://settings/nope").is_err());
         assert!(parse("chro://settings/").is_err());
     }

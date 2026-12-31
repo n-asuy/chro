@@ -61,12 +61,24 @@ pub fn parts(
         shown.is_running(),
         screen.is_stopping,
         is_empty,
-        composer.is_uploading() || screen.is_offline(cx),
+        composer.is_uploading() || screen.is_offline(cx) || screen.cloud_result.blocks_send(),
     );
+    let mut header: Vec<_> = super::queue::composer_header(screen, &shown, ime_open, cx)
+        .into_iter()
+        .collect();
+    if screen.cloud_result.on_hold() {
+        header.push(
+            div()
+                .debug_selector(|| "cloud-review-hint".into())
+                .px(px(8.))
+                .text_style(TextStyle::new(14.))
+                .text_color(cx.palette().t300)
+                .child(crate::services::conversation::cloud_result::text::HINT)
+                .into_any_element(),
+        );
+    }
     ComposerParts {
-        header: super::queue::composer_header(screen, &shown, ime_open, cx)
-            .into_iter()
-            .collect(),
+        header,
         trailing: Some(send_controls(screen, controls, cx)),
     }
 }

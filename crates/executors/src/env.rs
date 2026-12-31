@@ -68,8 +68,15 @@ impl ExecutionEnv {
     }
 
     pub fn merge(&mut self, other: &HashMap<String, String>) {
-        self.vars
-            .extend(other.iter().map(|(k, v)| (k.clone(), v.clone())));
+        self.vars.extend(
+            other
+                .iter()
+                .filter(|(k, _)| {
+                    // A profile must never select another session's guest mounts.
+                    !crate::spawn::cloud_guest() || k.as_str() != SESSION_ENV
+                })
+                .map(|(k, v)| (k.clone(), v.clone())),
+        );
     }
 
     pub fn with_overrides(mut self, overrides: &HashMap<String, String>) -> Self {
@@ -100,6 +107,8 @@ impl ExecutionEnv {
 /// attempts to supply them.
 #[derive(Debug, Clone, Default)]
 pub struct EnvPolicy {
+    #[cfg(unix)]
+    guest_session: Option<String>,
     vars: HashMap<String, String>,
     session_identity: bool,
     remove_inherited: Vec<String>,
@@ -114,6 +123,8 @@ impl EnvPolicy {
             .collect();
         vars.extend(env.vars.clone());
         Self {
+            #[cfg(unix)]
+            guest_session: env.get(SESSION_ENV).cloned(),
             vars,
             session_identity: true,
             ..Self::default()
@@ -122,6 +133,8 @@ impl EnvPolicy {
 
     pub fn shared(env: &ExecutionEnv) -> Self {
         Self {
+            #[cfg(unix)]
+            guest_session: env.get(SESSION_ENV).cloned(),
             vars: env.vars.clone(),
             ..Self::default()
         }
@@ -129,6 +142,40 @@ impl EnvPolicy {
 
     pub fn helper() -> Self {
         Self::default()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn guest_session(&self) -> Option<&str> {
+        self.guest_session.as_deref()
+    }
+
+    /// Only explicit harness settings, never the server's environment.
+    #[cfg(unix)]
+    pub(crate) fn guest_env(&self) -> Vec<String> {
+        let mut env = vec![
+            "PATH=/usr/local/bin:/usr/bin:/bin".into(),
+            "HOME=/home/chro".into(),
+            "TMPDIR=/tmp".into(),
+            "LANG=C.UTF-8".into(),
+            "CHROME_USER_DATA_DIR=/browser".into(),
+        ];
+        for key in [
+            "TERM",
+            "NO_COLOR",
+            "NODE_NO_WARNINGS",
+            "MCP_TOOL_TIMEOUT",
+            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+        ] {
+            if let Some(value) = self.vars.get(key)
+                && value.len() <= 64
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            {
+                env.push(format!("{key}={value}"));
+            }
+        }
+        env
     }
 
     /// Harness defaults yield to explicit profile settings.

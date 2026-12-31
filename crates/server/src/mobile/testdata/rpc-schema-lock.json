@@ -133,6 +133,9 @@
         }
       ]
     },
+    "GET /rpc/cloud/sessions/:task_id": {
+      "location": "string"
+    },
     "GET /rpc/cloud/sessions/:task_id/waiting-result": {
       "conflicts": "null",
       "created_at": "string",
@@ -534,6 +537,16 @@
       ],
       "overflowed": "boolean"
     },
+    "GET /rpc/remote-hosts": [
+      {
+        "base_url": "string",
+        "enabled": "boolean",
+        "id": "string",
+        "name": "string",
+        "protocol": "string",
+        "status": "string"
+      }
+    ],
     "GET /rpc/session-list": {
       "sessions": [
         {

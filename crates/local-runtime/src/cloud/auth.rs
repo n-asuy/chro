@@ -12,7 +12,8 @@ use crypto_box::{
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use std::{
-    path::PathBuf,
+    collections::HashMap,
+    path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -100,6 +101,13 @@ fn settings_path_for_profile(
     Ok(base.join("cloud-settings.json"))
 }
 
+// A release can outlive its compiled Access application. Passive credential
+// checks must use the same audience as the most recent sign-in at this origin.
+fn discovered_audience() -> &'static Mutex<HashMap<String, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
 impl CloudSettings {
     /// The directory of this profile's Cloud settings. Other connection
     /// settings of the profile (the remote host registry) live beside them.
@@ -109,7 +117,13 @@ impl CloudSettings {
     }
 
     pub fn load() -> Result<Self> {
-        let path = settings_path()?;
+        Self::load_from(
+            &settings_path()?,
+            std::env::var("CHRO_CLOUD_ACCESS_AUDIENCE").ok(),
+        )
+    }
+
+    fn load_from(path: &Path, audience: Option<String>) -> Result<Self> {
         let file = if path.exists() {
             Some(serde_json::from_slice::<Self>(&std::fs::read(path)?)?)
         } else {
@@ -117,7 +131,7 @@ impl CloudSettings {
         };
         Self::resolve(
             std::env::var("CHRO_CLOUD_CONTROL_PLANE_URL").ok(),
-            std::env::var("CHRO_CLOUD_ACCESS_AUDIENCE").ok(),
+            audience,
             std::env::var("CHRO_CLOUD_TRANSFER_URL").ok(),
             file,
             option_env!("CHRO_CLOUD_CONTROL_PLANE_URL"),
@@ -133,34 +147,109 @@ impl CloudSettings {
         built_url: Option<&str>,
         built_audience: Option<&str>,
     ) -> Result<Self> {
+        let control_plane_url = url
+            .or_else(|| file.as_ref().map(|s| s.control_plane_url.clone()))
+            .or_else(|| {
+                built_url
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            })
+            .context(SignInError::NotConfigured)?;
+        let origin = validate_url(&control_plane_url)?.origin();
+        let built_audience = built_audience.filter(|s| !s.trim().is_empty());
+        let audience = audience
+            .or_else(|| {
+                discovered_audience()
+                    .lock()
+                    .unwrap()
+                    .get(&origin.ascii_serialization())
+                    .cloned()
+            })
+            .or_else(|| {
+                let built = validate_url(built_url?).ok()?;
+                built_audience
+                    .filter(|_| built.origin() == origin)
+                    .map(str::to_owned)
+            })
+            .or_else(|| file.as_ref().map(|s| s.audience.clone()))
+            .or_else(|| built_audience.map(str::to_owned))
+            .context(SignInError::NotConfigured)?;
         let settings = Self {
-            control_plane_url: url
-                .or_else(|| file.as_ref().map(|s| s.control_plane_url.clone()))
-                .or_else(|| {
-                    built_url
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned)
-                })
-                .context(SignInError::NotConfigured)?,
-            audience: audience
-                .or_else(|| file.as_ref().map(|s| s.audience.clone()))
-                .or_else(|| {
-                    built_audience
-                        .filter(|s| !s.trim().is_empty())
-                        .map(str::to_owned)
-                })
-                .context(SignInError::NotConfigured)?,
+            control_plane_url,
+            audience,
             transfer_url: transfer
                 .or_else(|| file.map(|s| s.transfer_url))
                 .unwrap_or_else(|| "https://login.cloudflareaccess.org".into()),
         };
-        validate_url(&settings.control_plane_url)?;
         validate_url(&settings.transfer_url)?;
         if settings.audience.trim().is_empty() {
             bail!("Cloud Access audience is missing");
         }
         Ok(settings)
     }
+}
+
+fn access_login_audience(location: &str) -> Option<String> {
+    let url = Url::parse(location).ok()?;
+    // URL parsing canonicalizes HTTPS domain names to lowercase.
+    if url.scheme() != "https"
+        || !url.host_str()?.ends_with(".cloudflareaccess.com")
+        || !(url.path() == "/cdn-cgi/access/login"
+            || url.path().starts_with("/cdn-cgi/access/login/"))
+    {
+        return None;
+    }
+    let (_, kid) = url.query_pairs().find(|(name, _)| name == "kid")?;
+    (kid.len() == 64 && kid.bytes().all(|b| b.is_ascii_hexdigit())).then(|| kid.into_owned())
+}
+
+async fn probe_audience(url: &Url) -> Option<String> {
+    let response = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .ok()?
+        .get(url.clone())
+        .send()
+        .await
+        .ok()?;
+    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return None;
+    }
+    access_login_audience(
+        response
+            .headers()
+            .get(reqwest::header::LOCATION)?
+            .to_str()
+            .ok()?,
+    )
+}
+
+fn repair_audience(path: &Path, url: &Url, audience: &str) -> Result<()> {
+    let original = std::fs::read(path)?;
+    let mut file: serde_json::Value = serde_json::from_slice(&original)?;
+    let control = file["control_plane_url"]
+        .as_str()
+        .context("Missing Cloud URL")?;
+    if validate_url(control)?.origin() != url.origin() || file["audience"] == audience {
+        return Ok(());
+    }
+    file["audience"] = audience.into();
+    let mut temp =
+        tempfile::NamedTempFile::new_in(path.parent().context("Missing settings directory")?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        temp.as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    serde_json::to_writer_pretty(&mut temp, &file)?;
+    temp.as_file().sync_all()?;
+    // Leave concurrent profile edits intact.
+    if std::fs::read(path)? == original {
+        temp.persist(path)?;
+    }
+    Ok(())
 }
 
 /// The keychain service of the Cloud sign-in.
@@ -427,10 +516,35 @@ pub async fn begin_sign_in() -> Result<()> {
 /// browser approval, long-poll, nonce-prefixed NaCl box. No credential file or
 /// organization token is written; only the app token enters the OS keychain.
 pub async fn start_sign_in() -> Result<Option<String>> {
-    let settings = CloudSettings::load()?;
+    if attempt().lock().unwrap().cancel.is_some() {
+        return Ok(None);
+    }
+    let path = settings_path()?;
+    let audience = std::env::var("CHRO_CLOUD_ACCESS_AUDIENCE").ok();
+    let probe = audience.is_none();
+    let settings = CloudSettings::load_from(&path, audience)?;
+    start_sign_in_with(&path, settings, probe).await
+}
+
+async fn start_sign_in_with(
+    path: &Path,
+    mut settings: CloudSettings,
+    probe: bool,
+) -> Result<Option<String>> {
+    let control = validate_url(&settings.control_plane_url)?;
+    let discovered = if probe {
+        probe_audience(&control)
+            .await
+            .filter(|kid| *kid != settings.audience)
+    } else {
+        None
+    };
+    if let Some(kid) = &discovered {
+        settings.audience.clone_from(kid);
+    }
     let secret = SecretKey::generate(&mut OsRng);
     let key = URL_SAFE.encode(secret.public_key().as_bytes());
-    let mut redirect = validate_url(&settings.control_plane_url)?;
+    let mut redirect = control.clone();
     redirect.set_path("/");
     redirect
         .query_pairs_mut()
@@ -449,10 +563,19 @@ pub async fn start_sign_in() -> Result<Option<String>> {
         if state.cancel.is_some() {
             return Ok(None);
         }
+        if let Some(kid) = &discovered {
+            discovered_audience()
+                .lock()
+                .unwrap()
+                .insert(control.origin().ascii_serialization(), kid.clone());
+        }
         state.credential_access_requested = true;
         state.cancel = Some(cancel.clone());
         state.url = Some(browser.to_string());
         state.error = None;
+    }
+    if let Some(kid) = discovered {
+        let _ = repair_audience(path, &control, &kid);
     }
     tokio::spawn(async move {
         let result = tokio::select! {
@@ -911,6 +1034,155 @@ mod tests {
         assert!(CloudSettings::resolve(None, None, None, None, None, None).is_err());
         assert!(CloudSettings::resolve(None, None, None, None, Some(""), Some("")).is_err());
     }
+
+    #[test]
+    fn audience_precedence_is_scoped_to_the_resolved_origin() {
+        let resolve = |built_url, built_audience, audience| {
+            CloudSettings::resolve(
+                None,
+                audience,
+                None,
+                Some(test_settings()),
+                built_url,
+                built_audience,
+            )
+            .unwrap()
+            .audience
+        };
+        let same = Some("https://CLOUD.example.test:443");
+        assert_eq!(resolve(same, Some("built"), None), "built");
+        assert_eq!(resolve(same, Some("built"), Some("env".into())), "env");
+        assert_eq!(resolve(same, None, None), "test");
+        assert_eq!(resolve(same, Some(" "), None), "test");
+        assert_eq!(resolve(None, None, None), "test");
+        for other in [
+            "https://other.example.test",
+            "https://cloud.example.test:8443",
+            "invalid",
+        ] {
+            assert_eq!(resolve(Some(other), Some("built"), None), "test");
+        }
+    }
+
+    #[test]
+    fn only_access_login_redirects_with_a_hex_application_id_are_accepted() {
+        let kid = "aB09".repeat(16);
+        let login = "https://TEAM.cloudflareaccess.com/cdn-cgi/access/login";
+        assert_eq!(
+            access_login_audience(&format!("{login}?kid={kid}")),
+            Some(kid.clone())
+        );
+        for invalid in [
+            format!("{login}?kid={kid}0"),
+            format!("{login}?kid={}z", &kid[..63]),
+            format!("{login}?other={kid}"),
+            format!("{login}extra?kid={kid}"),
+            format!("http://team.cloudflareaccess.com/cdn-cgi/access/login?kid={kid}"),
+            format!("https://fakecloudflareaccess.com/cdn-cgi/access/login?kid={kid}"),
+            format!(
+                "https://team.cloudflareaccess.com.example.test/cdn-cgi/access/login?kid={kid}"
+            ),
+        ] {
+            assert_eq!(access_login_audience(&invalid), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn sign_in_repairs_only_verified_access_redirects_and_reuses_the_audience() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let path = settings_path_for_profile(Some(dir.path().into()), || panic!()).unwrap();
+        let kid = "ab12".repeat(16);
+        for (status, host, accepted) in [
+            (200, "team.cloudflareaccess.com", false),
+            (302, "other.example.test", false),
+            (302, "team.cloudflareaccess.com", true),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap());
+            let location = format!(
+                "https://{host}/cdn-cgi/access/login/cloud.example.test?kid={kid}&redirect_url=%2F"
+            );
+            let edge = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut socket).lines();
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), "GET / HTTP/1.1");
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    let header = line.to_ascii_lowercase();
+                    assert!(!header.starts_with("authorization:"));
+                    assert!(!header.starts_with("cookie:"));
+                    assert!(!header.starts_with("cf-access-"));
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n"
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let file = CloudSettings {
+                control_plane_url: format!("{origin}/"),
+                audience: "file".into(),
+                transfer_url: format!("{origin}/relay"),
+            };
+            let original = serde_json::to_vec(&file).unwrap();
+            std::fs::write(&path, &original).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let resolve = |audience| {
+                CloudSettings::resolve(
+                    Some(origin.clone()),
+                    audience,
+                    None,
+                    Some(file.clone()),
+                    Some(&origin),
+                    Some("built"),
+                )
+                .unwrap()
+            };
+            let page = start_sign_in_with(&path, resolve(None), true)
+                .await
+                .unwrap()
+                .unwrap();
+            cancel_sign_in().await;
+            edge.await.unwrap();
+            let expected = if accepted { kid.as_str() } else { "built" };
+            let browser = Url::parse(&page).unwrap();
+            assert_eq!(browser.path(), "/cdn-cgi/access/cli");
+            let query = browser.query_pairs().collect::<HashMap<_, _>>();
+            assert_eq!(query["aud"], expected);
+            let redirect = Url::parse(&query["redirect_url"]).unwrap();
+            assert!(redirect
+                .query_pairs()
+                .any(|(k, v)| k == "aud" && v == expected));
+            let saved = std::fs::read(&path).unwrap();
+            if accepted {
+                let repaired: CloudSettings = serde_json::from_slice(&saved).unwrap();
+                assert_eq!(repaired.control_plane_url, file.control_plane_url);
+                assert_eq!(repaired.transfer_url, file.transfer_url);
+                assert_eq!(repaired.audience, kid);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+                }
+            } else {
+                assert_eq!(saved, original);
+            }
+            let reloaded = resolve(None);
+            assert_eq!(reloaded.audience, expected);
+            assert_eq!(resolve(Some("env".into())).audience, "env");
+            let payload =
+                URL_SAFE_NO_PAD.encode(format!(r#"{{"aud":"{expected}","exp":{}}}"#, u64::MAX));
+            valid_token(&format!("header.{payload}.sig"), &reloaded.audience).unwrap();
+            discovered_audience().lock().unwrap().remove(&origin);
+        }
+    }
+
     #[tokio::test]
     async fn verification_sends_client_token_and_distinguishes_edge_from_outage() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

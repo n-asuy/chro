@@ -3,6 +3,9 @@ use super::*;
 
 pub(super) struct Bar {
     tab: TabId,
+    focus: FocusHandle,
+    escape: crate::edge::model::EscapePress,
+    escape_armed: bool,
     main: AnyWindowHandle,
     popup: Option<AnyWindowHandle>,
     project: Option<Option<String>>,
@@ -138,6 +141,9 @@ impl ChroShell {
         self.focus_bar = Some(Bar {
             tab,
             main,
+            focus: cx.focus_handle(),
+            escape: Default::default(),
+            escape_armed: true,
             popup: None,
             project: None,
             choosing: false,
@@ -166,6 +172,12 @@ impl ChroShell {
     pub fn mount_focus_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(bar) = &mut self.focus_bar {
             bar.popup = Some(window.window_handle());
+            cx.on_focus_lost(window, |shell, window, cx| {
+                if let Some(bar) = &shell.focus_bar {
+                    bar.focus.focus(window, cx);
+                }
+            })
+            .detach();
             window.focus(&self.composers[&bar.tab].read(cx).focus_handle(), cx);
         }
     }
@@ -178,6 +190,7 @@ impl ChroShell {
             return;
         };
         self.runtime_menu = None;
+        self.composer_tools_menu = None;
         self.composer_popovers.remove(&bar.tab);
         self.notify_region(regions::Region::Composer(bar.tab), cx);
         let input = self.composers.get(&bar.tab).cloned();
@@ -226,6 +239,8 @@ impl ChroShell {
         };
         let tab = bar.tab;
         bar.error = None;
+        // The press that cancelled the picker still belongs to it.
+        bar.escape_armed = false;
         // The picker hid the pill and may have left another app active:
         // bring the pill back in front with its input focused.
         if let (Some(handle), Some(platform), Some(input)) = (
@@ -322,6 +337,44 @@ impl ChroShell {
         .detach();
     }
 
+    pub fn sample_focus_escape(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = &mut self.focus_bar else {
+            return;
+        };
+        if !down {
+            bar.escape_armed = true;
+        }
+        let eligible = bar.escape_armed && !bar.sending && !window.is_window_active();
+        if bar.escape.sample(down, eligible) && !self.composers[&bar.tab].read(cx).is_composing() {
+            self.handle_focus_escape(window, cx);
+        }
+    }
+
+    fn handle_focus_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = &mut self.focus_bar else {
+            return;
+        };
+        let tab = bar.tab;
+        if self.dictation.flow.phase != crate::dictation_flow::Phase::Idle {
+            self.cancel_dictation(cx);
+        } else if bar.choosing {
+            bar.choosing = false;
+        } else if self.runtime_menu.take().is_some() || self.composer_tools_menu.take().is_some() {
+            window.focus(&self.composers[&tab].read(cx).focus_handle(), cx);
+        } else if self.handle_composer_popover_key(tab, "escape", None, window, cx) {
+            return;
+        } else if self
+            .focus_bar
+            .as_mut()
+            .and_then(|bar| bar.error.take())
+            .is_none()
+        {
+            self.close_focus_bar(false, cx);
+            return;
+        }
+        cx.notify();
+    }
+
     fn focus_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.focus_tab() else { return };
         if self.focus_bar.as_ref().is_some_and(|bar| bar.sending) {
@@ -330,6 +383,19 @@ impl ChroShell {
             return;
         }
         if self.composers[&tab].read(cx).is_composing() {
+            return;
+        }
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            if !event.is_held
+                && self
+                    .focus_bar
+                    .as_mut()
+                    .is_some_and(|bar| bar.escape_armed && bar.escape.key_down())
+            {
+                self.handle_focus_escape(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         if self.runtime_menu.is_some() {
@@ -344,17 +410,6 @@ impl ChroShell {
         }
         let key = event.keystroke.key.as_str();
         if self.handle_composer_popover_key(tab, key, None, window, cx) {
-            window.prevent_default();
-            cx.stop_propagation();
-        } else if key == "escape" {
-            if let Some(bar) = &mut self.focus_bar {
-                if bar.choosing {
-                    bar.choosing = false;
-                    cx.notify();
-                } else if !bar.sending {
-                    self.close_focus_bar(false, cx);
-                }
-            }
             window.prevent_default();
             cx.stop_propagation();
         }
@@ -681,6 +736,14 @@ impl ChroShell {
             .justify_end()
             .px(px(look::WINDOW_INSET_X))
             .pb(px(look::WINDOW_INSET_BOTTOM))
+            .track_focus(&bar.focus)
+            .capture_key_up(cx.listener(|shell, event: &gpui::KeyUpEvent, _, _| {
+                if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    if let Some(bar) = &mut shell.focus_bar {
+                        bar.escape.key_up();
+                    }
+                }
+            }))
             .capture_key_down(cx.listener(Self::focus_key))
             .child(
                 div()
@@ -908,10 +971,10 @@ mod tests {
         shown: RefCell<Vec<AnyWindowHandle>>,
     }
 
-    struct Blank;
-    impl Render for Blank {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
+    struct TestBar(Entity<ChroShell>);
+    impl Render for TestBar {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.0.update(cx, |shell, cx| shell.render_focus_bar(cx))
         }
     }
 
@@ -924,7 +987,10 @@ mod tests {
         ) -> anyhow::Result<()> {
             cx.open_window(gpui::WindowOptions::default(), |window, cx| {
                 shell.update(cx, |shell, cx| shell.mount_focus_bar(window, cx));
-                cx.new(|_| Blank)
+                cx.new(|cx| {
+                    cx.observe(&shell, |_, _, cx| cx.notify()).detach();
+                    TestBar(shell)
+                })
             })?;
             Ok(())
         }
@@ -1008,6 +1074,99 @@ mod tests {
         #[cfg(feature = "edge-parity")]
         fn write_parity_geometry(&self, report: &serde_json::Value) {
             self.edge.write_parity_geometry(report)
+        }
+    }
+
+    fn open_pill(cx: &mut gpui::TestAppContext) -> (Entity<ChroShell>, gpui::VisualTestContext) {
+        let clock = Rc::new(crate::shell::host::ManualClock::new());
+        let (shell, mut main) = open_window(clock, Default::default(), cx);
+        open_fixture_project(&shell, &mut main);
+        main.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.edge_platform = Some(Rc::new(Recording::default()));
+                let tab = shell.active_surface_tab().unwrap().id;
+                shell.open_focus_bar(tab, window, cx);
+            })
+        });
+        main.run_until_parked();
+        let popup = shell.read_with(&main, |shell, _| {
+            shell.focus_bar.as_ref().unwrap().popup.unwrap()
+        });
+        (shell, gpui::VisualTestContext::from_window(popup, cx))
+    }
+
+    #[gpui::test]
+    fn inactive_pill_escape_closes_tools_then_the_pill(cx: &mut gpui::TestAppContext) {
+        let (shell, mut pill) = open_pill(cx);
+        pill.deactivate_window();
+        pill.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                assert!(!window.is_window_active());
+                shell.composer_tools_menu = shell.focus_tab();
+                shell.sample_focus_escape(true, window, cx);
+                shell.sample_focus_escape(true, window, cx);
+                assert!(shell.composer_tools_menu.is_none());
+                assert!(shell.focus_bar.is_some());
+                shell.sample_focus_escape(false, window, cx);
+                shell.sample_focus_escape(true, window, cx);
+                assert!(shell.focus_bar.is_none());
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn focus_bar_escape_survives_blur_and_capture_release(cx: &mut gpui::TestAppContext) {
+        let (shell, mut pill) = open_pill(cx);
+        pill.deactivate_window();
+        pill.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.focus_capture_result(Ok(None), cx);
+                shell.sample_focus_escape(true, window, cx);
+                shell.sample_focus_escape(true, window, cx);
+                assert!(!shell.focus_bar.as_ref().unwrap().escape_armed);
+            })
+        });
+        pill.run_until_parked();
+        pill.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.sample_focus_escape(false, window, cx);
+                window.blur(cx);
+                let bar = shell.focus_bar.as_mut().unwrap();
+                bar.choosing = true;
+                bar.error = Some("test");
+                cx.notify();
+            })
+        });
+        pill.run_until_parked();
+        pill.update(|window, cx| {
+            assert!(shell
+                .read(cx)
+                .focus_bar
+                .as_ref()
+                .unwrap()
+                .focus
+                .is_focused(window));
+        });
+        for step in 0..3 {
+            pill.simulate_keystrokes("escape");
+            shell.read_with(&pill, |shell, _| match step {
+                0 => {
+                    let bar = shell.focus_bar.as_ref().unwrap();
+                    assert!(!bar.choosing && bar.error.is_some());
+                }
+                1 => assert!(shell.focus_bar.as_ref().unwrap().error.is_none()),
+                _ => assert!(shell.focus_bar.is_none()),
+            });
+            if step < 2 {
+                pill.update(|window, cx| {
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent {
+                            keystroke: Keystroke::parse("escape").unwrap(),
+                        }),
+                        cx,
+                    );
+                });
+            }
         }
     }
 

@@ -160,8 +160,28 @@ impl EdgePlatform for DesktopEdgePlatform {
                     let _ = weak.update(cx, |shell, cx| shell.close_focus_bar(false, cx));
                     false
                 });
-                cx.new(|cx| {
+                cx.new(|cx: &mut gpui::Context<FocusBar>| {
                     cx.observe(&shell, |_, _, cx| cx.notify()).detach();
+                    cx.spawn_in(window, async move |bar, cx| loop {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(16))
+                            .await;
+                        if bar
+                            .update_in(cx, |bar, window, cx| {
+                                if !capture::is_open() {
+                                    if let Some(sample) = native::sample() {
+                                        bar.0.update(cx, |shell, cx| {
+                                            shell.sample_focus_escape(sample.escape, window, cx)
+                                        });
+                                    }
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    })
+                    .detach();
                     FocusBar(shell)
                 })
             },

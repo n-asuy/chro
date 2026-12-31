@@ -173,6 +173,36 @@ pub(crate) const GUI_ROUTES: &[(&str, &str, Destination)] = &[
     ),
     (
         "routes/rpc/cloud.rs",
+        "/cloud/vm",
+        Excluded("the owner manages the shared Cloud machine and its sign-ins"),
+    ),
+    (
+        "routes/rpc/cloud.rs",
+        "/cloud/vm/wake",
+        Excluded("the owner manages the shared Cloud machine and its sign-ins"),
+    ),
+    (
+        "routes/rpc/cloud.rs",
+        "/cloud/vm/sleep",
+        Excluded("the owner manages the shared Cloud machine and its sign-ins"),
+    ),
+    (
+        "routes/rpc/cloud.rs",
+        "/cloud/vm/resize",
+        Excluded("the owner manages the shared Cloud machine and its sign-ins"),
+    ),
+    (
+        "routes/rpc/cloud.rs",
+        "/cloud/vm/reset",
+        Excluded("the owner manages the shared Cloud machine and its sign-ins"),
+    ),
+    (
+        "routes/rpc/cloud.rs",
+        "/cloud/vm/agent-sign-in/:agent/:action",
+        Excluded("the owner manages the shared Cloud machine and its sign-ins"),
+    ),
+    (
+        "routes/rpc/cloud.rs",
         "/cloud/status",
         Excluded("the cloud sign-in is the person's own"),
     ),

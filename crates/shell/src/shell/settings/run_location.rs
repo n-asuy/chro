@@ -1,4 +1,4 @@
-//! Settings › 接続 › セッションの実行先: this computer or a remote host. A
+//! Settings › Cloud・接続先 › セッションの実行先: this computer or a remote host. A
 //! remote host is checked (reachable, token, version) before the window
 //! switches to it; the token goes to the platform keychain, never to the
 //! preferences.
@@ -282,9 +282,39 @@ impl ChroShell {
 
     // -- Page ---------------------------------------------------------------
 
-    /// Settings › 接続: the accounts (issue trackers and Slack), the remote
-    /// hosts while their beta is on, then where sessions run. A webhook's
-    /// signing secret is set on its automation, not here.
+    pub(in crate::shell) fn cloud_locations_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(SETTINGS_SECTION_GAP))
+            .child(settings_page_header(
+                self.text(T::SettingsTabsCloudLocations),
+                Some(self.text(T::CloudLocationsDescription).into()),
+            ))
+            .child(self.render_cloud_locations_cloud_section(cx))
+            .when(self.remote_hosts_enabled(), |page| {
+                page.child(self.remote_hosts_settings_content(cx))
+            })
+            .child(self.run_location_section(cx))
+            .into_any_element()
+    }
+
+    fn render_cloud_locations_cloud_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.cloud.access.enabled() {
+            return settings_section(
+                self.text(T::CloudLocationCloud),
+                Some(self.text(T::CloudVmDescription)),
+            )
+            .child(settings_card().child(self.cloud_vm_panel(None, cx)))
+            .into_any_element();
+        }
+        settings_section(self.text(T::CloudLocationCloud), None)
+            .child(self.cloud_access_row(cx))
+            .into_any_element()
+    }
+
     pub(in crate::shell) fn connections_page(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .w_full()
@@ -296,10 +326,25 @@ impl ChroShell {
                 None,
             ))
             .child(self.accounts_section(cx))
-            .when(self.remote_hosts_enabled(), |page| {
-                page.child(self.connections_settings_content(cx))
-            })
-            .child(self.run_location_section(cx))
+            .child(
+                settings_card().child(
+                    settings_row(
+                        self.text(T::ConnectionsWebhookKeys),
+                        Some(self.text(T::ConnectionsWebhookKeysDescription)),
+                    )
+                    .child(native_button(
+                        "connections-webhook-automations",
+                        self.text(T::AutomationsTitle),
+                        false,
+                        false,
+                        ui_core::ButtonVariant::Outline,
+                        cx.surface_listener(|shell, _event, window, cx| {
+                            shell.close_settings(window, cx);
+                            shell.open_automations(cx);
+                        }),
+                    )),
+                ),
+            )
             .into_any_element()
     }
 

@@ -21,6 +21,18 @@ use gpui::{
 /// The bar's height; the conversation scrolls under it.
 pub const HEIGHT: f32 = crate::ui::floating_bar::HEIGHT;
 
+fn location_status(location: Option<&str>, running: bool, on_hold: bool) -> Option<String> {
+    if on_hold {
+        return Some("Cloud · Result on hold".into());
+    }
+    let name = location?;
+    Some(if running {
+        format!("{name} · Running")
+    } else {
+        name.to_owned()
+    })
+}
+
 impl SessionScreen {
     /// The bar floating over the conversation.
     pub(super) fn header(
@@ -122,6 +134,24 @@ impl SessionScreen {
         let small = TextStyle::new(12.).line_height(1.2);
         if self.is_offline(cx) {
             return connecting_label(small, 11., 4., p.t300).into_any_element();
+        }
+        if let Some(status) = location_status(
+            self.memory.location.as_deref(),
+            shown.is_running(),
+            self.cloud_result.on_hold(),
+        ) {
+            // Keep the status visible on narrow screens, even with a long project name.
+            return div()
+                .max_w_full()
+                .flex()
+                .items_center()
+                .text_style(small)
+                .text_color(p.t300)
+                .when_some(self.project_name(cx), |line, project| {
+                    line.child(title_line(format!("{project} · ")).min_w_0())
+                })
+                .child(title_line(status).flex_none())
+                .into_any_element();
         }
         let Some((relation, source)) = self
             .continued_from(shown, cx)
@@ -542,5 +572,27 @@ impl Render for ConversationMenu {
                     .chain(references)
                     .chain([rename, change_icon]),
             ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_names_the_target_and_prioritizes_a_hold_over_running() {
+        assert_eq!(location_status(None, false, false), None);
+        assert_eq!(
+            location_status(Some("Cloud"), true, false).as_deref(),
+            Some("Cloud · Running")
+        );
+        assert_eq!(
+            location_status(Some("dev-ubuntu"), false, false).as_deref(),
+            Some("dev-ubuntu")
+        );
+        assert_eq!(
+            location_status(None, true, true).as_deref(),
+            Some("Cloud · Result on hold")
+        );
     }
 }

@@ -811,6 +811,34 @@ pub struct Sample {
     pub escape: bool,
 }
 
+/// A press can reach both the global sampler and the window during a
+/// change of activation. Only the first delivery may dismiss a layer.
+#[derive(Default)]
+pub struct EscapePress {
+    last_escape: bool,
+    handled: bool,
+}
+
+impl EscapePress {
+    pub fn sample(&mut self, down: bool, eligible: bool) -> bool {
+        let was_escape = std::mem::replace(&mut self.last_escape, down);
+        if was_escape && !down {
+            self.handled = false;
+        }
+        !was_escape && down && eligible && self.key_down()
+    }
+
+    pub fn key_down(&mut self) -> bool {
+        !std::mem::replace(&mut self.handled, true)
+    }
+
+    pub fn key_up(&mut self) {
+        if !self.last_escape {
+            self.handled = false;
+        }
+    }
+}
+
 /// Where the edge window sits in the window stack. At rest it floats over
 /// ordinary windows; while the person uses it, it rises above other apps'
 /// always-on-top windows so nothing covers the surface under their hand.
@@ -1028,6 +1056,24 @@ pub fn bar_heights(recent: &[f32]) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escape_is_consumed_once_across_window_activation_changes() {
+        let mut press = EscapePress::default();
+        assert!(press.key_down());
+        assert!(!press.sample(true, true));
+        press.key_up();
+        assert!(!press.sample(true, true));
+        assert!(!press.sample(false, true));
+
+        assert!(press.sample(true, true));
+        assert!(!press.key_down());
+        assert!(!press.sample(false, false));
+        assert!(!press.sample(true, false));
+        assert!(!press.sample(true, true));
+        assert!(!press.sample(false, true));
+        assert!(press.sample(true, true));
+    }
 
     #[test]
     fn every_settings_page_opens_from_its_own_hit_target() {

@@ -391,7 +391,10 @@ mod tests {
         let endpoint = serve_repositories(machine_root.clone()).await;
         let local = temp.path().join("local");
         checkout(&local).await;
-        tokio::fs::write(local.join("a.txt"), "edited here\n")
+        cloud::git(&local, &["config", "core.autocrlf", "true"])
+            .await
+            .unwrap();
+        tokio::fs::write(local.join("a.txt"), "edited here\r\n")
             .await
             .unwrap();
         tokio::fs::write(local.join("new.txt"), "untracked\n")
@@ -407,7 +410,14 @@ mod tests {
             .unwrap();
 
         let machine = machine_root.join(session.to_string());
+        cloud::git(&machine, &["config", "core.autocrlf", "false"])
+            .await
+            .unwrap();
         workstate::restore(&machine, &start).await.unwrap();
+        assert_eq!(
+            tokio::fs::read(machine.join("a.txt")).await.unwrap(),
+            b"edited here\n"
+        );
         assert!(workstate::matches(&machine, &start).await.unwrap());
         tokio::fs::write(machine.join("agent.txt"), "agent\n")
             .await
@@ -435,6 +445,13 @@ mod tests {
             .unwrap();
         assert!(workstate::matches(&local, &start).await.unwrap());
         workstate::restore(&local, &end).await.unwrap();
+        assert!(workstate::matches(&local, &end).await.unwrap());
+        assert_eq!(
+            cloud::git(&local, &["status", "--porcelain"])
+                .await
+                .unwrap(),
+            ""
+        );
         assert_eq!(
             cloud::git(&local, &["log", "-1", "--format=%s"])
                 .await

@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.86
+
+- Your Cloud sessions now share one machine, with a separate sandbox for each session. Open **Cloud** in the header to see which sessions are using it. In **Settings › Cloud & locations**, check agent sign-ins and change the machine size immediately or after all active turns finish
+- Your Cloud machine sleeps after 30 minutes of inactivity. Choose **Sleep now** to put it to sleep sooner and keep your sign-ins. Resetting the machine erases its disk but keeps your chats and local worktrees on your Mac
+- Open **Work in** on desktop or iPhone to choose **This Mac**, **Cloud**, or an SSH host. On desktop, select **Connect** next to an offline host or hover over a disabled **Cloud** option to see why an agent can only run on your Mac
+- If files on your Mac change during a Cloud turn, your iPhone shows that the result is on hold. On your Mac, merge the result, replace your changes, or keep your changes
+- Chro now refreshes outdated Cloud sign-in settings automatically when you sign in
+- The macOS **Screen Recording** guide now fits in one row. Drag Chro into **System Settings** to grant access. The guide closes cleanly and its shadow no longer gets cut off
+- Press `Esc` to close popovers, the focus bar, and overlays at the edge of the screen, one layer at a time
+
 ## 0.1.85
 
 - Synced the web client workspace lockfile with plugin rule dependencies, bounded dependency fetches before offline license audits, stabilized first-paint SVG viewport fitting in sandboxed preview frames, and made desktop sleep-hold process tests portable on Windows
@@ -382,7 +392,7 @@
 - Reworked the onboarding agent step to detect installed CLI agents (Claude Code, Codex, pi) and pick a default: a missing agent now shows its install command with a guide link and a Retry instead of a dead end, and the step re-detects automatically when you return to the window after installing in a terminal
 - Removed the silent background installs and sign-in from onboarding (no more hidden `npm install -g` that could fail without telling you); agents now prompt for sign-in on first run and re-authenticate only when their token actually expires, and the manual "Reauthenticate" button next to an already signed-in agent in Settings is gone
 - Added a theme step to onboarding to pick Light, Dark, or System with an immediate live preview, skippable at any time
-- Reworked the left panel into three fixed sections — Pinned, Projects, and Chats — replacing the group-by dropdown; Projects still expand per repository into their sessions, and each section keeps the recent/name sort
+- Reworked the left panel into three fixed sections (Pinned, Projects, and Chats), replacing the group-by dropdown; Projects still expand per repository into their sessions, and each section keeps the recent/name sort
 - Added pinning for individual sessions and chats: right-click a row to Pin or Unpin, and pinned items lift to a Pinned section at the top (labeled with their originating project or "Chats"), ordered by urgency then most-recently pinned so awaiting-input and failed sessions still surface first
 - Gave non-development work a first-class Chats section that lists chats directly in the sidebar, replacing the previous nameless "General" bucket, and turned the project Home header into a searchable switcher that jumps to any open project or back to Chats
 - Reworked the file-search pane into a full-text search with a real query grammar: implicit AND between terms, explicit `OR`, `-` to exclude, `()` grouping, `"exact phrases"`, `/regex/`, field operators (`file:`, `path:`, `content:`, `tag:`, and `line:(…)` to require words on the same line), and `match-case:` control, defaulting to smart-case (case-sensitive only when you type an uppercase letter)
@@ -390,7 +400,7 @@
 - Added a search helper that appears when you focus the empty search box: a clickable reference of the available operators, your last 10 recent searches (de-duplicated and remembered across restarts) to re-run or clear, and inline file-name/path autocomplete while typing a `path:` or `file:` operator
 - Added an in-app feedback button to the project tab bar that opens a popover to send general feedback, a bug report, or a feature request straight to the maintainers, with a success toast, a retry prompt on failure, and a "Follow on X" link
 - Replaced the top-bar update button with an always-visible version chip that opens a Release notes modal listing the app's changelog newest-first with your running version marked "Current"; the update prompt is now a separate button that appears only when an update is actually available (download and install, restart-to-install, or retry), and the modal also carries a "Check for updates" action
-- Added a CLI status menu to the title bar showing each coding-agent CLI and chro's own CLI — whether it was found on PATH, the resolved path and source, and the version it reports — plus the latest published chro release, with an amber warning dot and a click-to-copy `npm install -g` command when a newer release is available or a stale binary is shadowing the intended one on PATH
+- Added a CLI status menu to the title bar showing each coding-agent CLI and chro's own CLI (whether it was found on PATH, the resolved path and source, and the version it reports), plus the latest published chro release, with an amber warning dot and a click-to-copy `npm install -g` command when a newer release is available or a stale binary is shadowing the intended one on PATH
 - Added a list/tree toggle to the Source Control panel's changed-file lists, nesting files under their folders with single-child folder chains collapsed into one row, remembered across reloads
 - Fixed sessions getting stuck forever on a running spinner when a run's setup was interrupted (navigating away or the app crashing mid-provisioning): session creation now finishes on the server independent of the request, a failed setup step marks the run failed and releases the session, and any leftover half-created sessions are finalized at startup instead of lingering as zombies
 - Fixed pressing Stop during the brief window before a run appears silently doing nothing; it now cancels the run as soon as it exists
@@ -407,7 +417,7 @@
 
 ## 0.1.39
 
-- Fixed shell commands an agent runs (including git hooks) failing with "command not found" for tools installed through your login shell — Homebrew, nvm, bun, rbenv, cargo, and the like — when the app is launched from the GUI: the app now merges your login shell's `PATH` at startup so those tools resolve the same way they do in your terminal
+- Fixed shell commands an agent runs (including git hooks) failing with "command not found" for tools installed through your login shell (Homebrew, nvm, bun, rbenv, cargo, and the like) when the app is launched from the GUI: the app now merges your login shell's `PATH` at startup so those tools resolve the same way they do in your terminal
 - Fixed live views such as the session list and conversations silently drifting out of date when their update stream briefly fell behind: the server now detects a backlogged stream and resends a fresh snapshot to catch the client back up, and subscribes before taking that snapshot so no update can slip through the gap at connect time
 - Fixed a record occasionally rendering blank or stale when an update for it arrived before the insert that created it, by applying such an early update as an insert instead of silently dropping it
 

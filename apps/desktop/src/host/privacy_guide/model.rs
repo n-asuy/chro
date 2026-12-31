@@ -157,8 +157,8 @@ pub fn frontmost_settings_window(windows: &[ScreenWindow], settings_pids: &[i32]
 }
 
 /// The guide window: the card and the transparent margin its shadow draws in.
-pub const GUIDE_WIDTH: f64 = 492.0;
-pub const GUIDE_HEIGHT: f64 = 104.0;
+pub const GUIDE_WIDTH: f64 = 472.0;
+pub const GUIDE_HEIGHT: f64 = 92.0;
 pub const GUIDE_MARGIN: f64 = 16.0;
 /// Space between the System Settings window and the card.
 const GAP: f64 = 8.0;
@@ -322,6 +322,21 @@ mod tests {
                 &[SETTINGS]
             ),
             Some(main)
+        );
+    }
+
+    #[test]
+    fn the_card_inside_the_shadow_margin_is_440_by_60() {
+        let frame = guide_frame(
+            Rect::new(200.0, 100.0, 715.0, 600.0),
+            &[display(1728.0, 1117.0)],
+        );
+        assert_eq!(
+            (
+                frame.width - 2.0 * GUIDE_MARGIN,
+                frame.height - 2.0 * GUIDE_MARGIN
+            ),
+            (440.0, 60.0)
         );
     }
 

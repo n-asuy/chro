@@ -1,89 +1,45 @@
-//! A session's cloud result that waits for a choice (desktop:
-//! cloud-result-notice.tsx).
-//!
-//! - Read again whenever the session's turns start or end; a read starts from
-//!   nothing shown, as the desktop's does.
-//! - While a result waits the session takes no new turn, so the card stays
-//!   until a choice is made.
-//! - A merge that left conflicts lists their files until dismissed.
-//! - A choice whose answer was lost is decided by reading the result again:
-//!   gone means it was made.
-use super::super::model::{outcome_unknown, Observed};
+//! The phone only reads a held result. The paired Mac decides how to apply it.
+use super::super::model::Observed;
 use super::super::Client;
-use crate::api::ApiError;
 use mobile_link::client::RawRequest;
 use mobile_link::routes;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use server_contract::operator::ErrorCode;
 use std::sync::LazyLock;
 
-/// The desktop's wording (en.ts).
 pub mod text {
     pub const TITLE: &str = "Cloud result on hold";
-    pub const DESCRIPTION: &str = "This session’s files changed while the turn ran in Cloud, so its result was not applied. Choose what to do with it before the next message.";
-    pub const DISMISS: &str = "Dismiss";
-    pub const FAILED: &str = "Could not apply the choice. Try again.";
-
-    pub fn conflicts(count: usize) -> String {
-        format!("Merged. {count} files have conflicts to resolve:")
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CloudResultChoice {
-    Merge,
-    Replace,
-    Keep,
-}
-
-impl CloudResultChoice {
-    pub const ALL: [Self; 3] = [Self::Merge, Self::Replace, Self::Keep];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Merge => "Merge",
-            Self::Replace => "Use the result",
-            Self::Keep => "Keep the changes made here",
-        }
-    }
-
-    pub fn hint(self) -> &'static str {
-        match self {
-            Self::Merge => "Combine the result with the changes made here",
-            Self::Replace => "Replace the changes made here, which are saved to a Git ref",
-            Self::Keep => "Leave the result unapplied in its Git ref",
-        }
-    }
+    pub const DESCRIPTION: &str =
+        "Files on the Mac changed during the run. Choose what to do with the result on your Mac.";
+    pub const HINT: &str = "Continue after reviewing on your Mac";
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum CloudResultState {
     #[default]
     None,
-    /// The result kept aside, by the turn it came from.
-    Waiting { task_run_id: String },
-    /// A merge done, with the files it left with conflict markers.
-    Conflicts(Vec<String>),
+    Checking,
+    Waiting {
+        task_run_id: String,
+    },
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CloudResultView {
-    pub state: CloudResultState,
-    /// The choice under way.
-    pub busy: Option<CloudResultChoice>,
-    pub error: Option<String>,
-    /// Bumped by every read and choice, so an older answer never lands over a newer one.
-    generation: u64,
+impl CloudResultState {
+    pub fn on_hold(&self) -> bool {
+        matches!(self, Self::Waiting { .. })
+    }
+
+    pub fn blocks_send(&self) -> bool {
+        !matches!(self, Self::None)
+    }
 }
 
-/// One session's waiting cloud result. Clones share it.
 #[derive(Clone)]
 pub struct CloudResult {
     client: Client,
     session_id: String,
-    view: Observed<CloudResultView>,
+    state: Observed<CloudResultState>,
 }
 
 #[derive(Deserialize)]
@@ -91,144 +47,51 @@ struct Waiting {
     task_run_id: String,
 }
 
-/// The choice made about the waiting result it names.
-#[derive(Serialize)]
-struct ResolutionRequest {
-    task_run_id: String,
-    choice: CloudResultChoice,
-}
-
-#[derive(Deserialize)]
-struct Resolution {
-    #[allow(dead_code)]
-    outcome: String,
-    conflicts: Vec<String>,
-}
-
 impl CloudResult {
     pub fn new(client: Client, session_id: String) -> Self {
         Self {
             client,
             session_id,
-            view: Observed::new(CloudResultView::default()),
+            state: Observed::new(CloudResultState::default()),
         }
     }
 
-    pub fn view(&self) -> CloudResultView {
-        self.view.snapshot()
+    pub fn on_hold(&self) -> bool {
+        self.state.read(CloudResultState::on_hold)
     }
 
-    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.view.changes()
+    pub fn blocks_send(&self) -> bool {
+        self.state.read(CloudResultState::blocks_send)
     }
 
-    fn waiting_request(&self) -> RawRequest {
-        RawRequest::route(&routes::CLOUD_WAITING_RESULT, &[&self.session_id])
-    }
-
-    /// The waiting result; None when there is none, or the desktop keeps the
-    /// choice to itself (one from before phones could choose).
-    async fn waiting(client: Client, request: RawRequest) -> Result<Option<String>, ApiError> {
-        let call = client.json::<Option<Waiting>>(request);
-        match call.await {
-            Ok(waiting) => Ok(waiting.map(|w| w.task_run_id)),
-            Err(error) if error.is(ErrorCode::Unauthorized) || error.is(ErrorCode::NotFound) => {
-                Ok(None)
-            }
-            Err(error) => Err(error),
-        }
-    }
-
+    /// The session screen owns one read task at a time. Keep a known hold
+    /// through reconnects and failed reads until the Mac returns JSON null.
     pub fn refresh(&self) -> impl std::future::Future<Output = ()> + 'static {
-        let mine = self.view.update(|v| {
-            v.generation += 1;
-            if matches!(v.state, CloudResultState::Waiting { .. }) {
-                v.state = CloudResultState::None;
-            }
-            v.error = None;
-            v.generation
-        });
-        let (client, request, view) = (
-            self.client.clone(),
-            self.waiting_request(),
-            self.view.clone(),
-        );
-        let task = self.client.runtime().spawn(async move {
-            let Ok(Some(task_run_id)) = Self::waiting(client, request).await else {
-                return;
-            };
-            view.update(|v| {
-                if v.generation == mine && !matches!(v.state, CloudResultState::Conflicts(_)) {
-                    v.state = CloudResultState::Waiting { task_run_id };
-                }
-            });
-        });
-        async move {
-            task.await.ok();
+        let state = self.state.clone();
+        if !self.on_hold() {
+            state.update(|s| *s = CloudResultState::Checking);
         }
-    }
-
-    pub fn choose(
-        &self,
-        choice: CloudResultChoice,
-    ) -> impl std::future::Future<Output = ()> + 'static {
-        let started = self.view.update(|v| match (&v.state, v.busy) {
-            (CloudResultState::Waiting { task_run_id }, None) => {
-                v.generation += 1;
-                v.busy = Some(choice);
-                v.error = None;
-                Some(task_run_id.clone())
-            }
-            _ => None,
-        });
-        let (client, view) = (self.client.clone(), self.view.clone());
-        let waiting_request = self.waiting_request();
-        let resolution_request = RawRequest::route(
-            &routes::CLOUD_WAITING_RESULT_RESOLUTION,
-            &[&self.session_id],
-        );
-        let task = self.client.runtime().spawn(async move {
-            let Some(task_run_id) = started else {
-                return;
-            };
-            let request = resolution_request.body(&ResolutionRequest {
-                task_run_id: task_run_id.clone(),
-                choice,
-            });
-            let answer = client.json::<Resolution>(request).await;
-            let next = match answer {
-                Ok(resolution) => Ok(if resolution.conflicts.is_empty() {
-                    CloudResultState::None
-                } else {
-                    CloudResultState::Conflicts(resolution.conflicts)
-                }),
-                Err(error) if outcome_unknown(&error) => {
-                    match Self::waiting(client, waiting_request).await {
-                        Ok(Some(still)) if still == task_run_id => Err(text::FAILED.to_owned()),
-                        _ => Ok(CloudResultState::None),
+        let request = RawRequest::route(&routes::CLOUD_WAITING_RESULT, &[&self.session_id]);
+        let call = self.client.json::<Option<Waiting>>(request);
+        async move {
+            let next = match call.await {
+                Ok(Some(waiting)) => CloudResultState::Waiting {
+                    task_run_id: waiting.task_run_id,
+                },
+                Ok(None) => CloudResultState::None,
+                // Older desktops may not expose this read.
+                Err(error)
+                    if error.is(ErrorCode::NotFound) || error.is(ErrorCode::Unauthorized) =>
+                {
+                    if state.read(CloudResultState::on_hold) {
+                        return;
                     }
+                    CloudResultState::None
                 }
-                Err(error) => Err(localize(&error.message).unwrap_or(text::FAILED).to_owned()),
+                Err(_) => return,
             };
-            view.update(|v| {
-                v.busy = None;
-                match next {
-                    Ok(state) => v.state = state,
-                    Err(message) => v.error = Some(message),
-                }
-            });
-        });
-        async move {
-            task.await.ok();
+            state.update(|s| *s = next);
         }
-    }
-
-    pub fn dismiss_conflicts(&self) {
-        self.view.update(|v| {
-            if matches!(v.state, CloudResultState::Conflicts(_)) {
-                v.state = CloudResultState::None;
-            }
-        });
     }
 }
 
@@ -251,8 +114,8 @@ pub fn localize(message: &str) -> Option<&'static str> {
             ("execution location cannot change", "The execution location cannot change after a session starts."),
             ("Cloud repository upload failed", "Could not upload the repository to Cloud. Sign in again and retry."),
             ("Cloud transfer failed", "Could not exchange this session’s files with Cloud. Retry the turn."),
-            ("files changed while the turn ran in Cloud", "This session’s files changed while the turn ran in Cloud. The result is kept aside until you choose what to do with it."),
-            ("Choose what to do with the cloud result", "Choose what to do with the cloud result before sending another message."),
+            ("files changed while the turn ran in Cloud", text::DESCRIPTION),
+            ("Choose what to do with the cloud result", text::HINT),
             ("runs only on this computer, not in Cloud", "This agent runs only on this computer, not in Cloud."),
             ("files are with its cloud turn", "This session’s files are with its cloud turn. Edit them when the turn ends."),
             ("Cloud.*(?:not configured|audience is missing)|Configure CHRO_CLOUD_ACCESS_AUDIENCE|Cannot locate cloud configuration", "Cloud is not configured. Check the control-plane URL and Access audience."),
@@ -307,66 +170,38 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_waiting_result_is_chosen_and_a_merge_lists_its_conflicts() {
-        let answers = Arc::new(Mutex::new(vec![
-            (
-                format!("GET {PATH}"),
-                json!({"status": 200, "body": {"task_run_id": "r9"}}),
-            ),
-            (
-                format!("POST {PATH}/resolution"),
-                json!({"status": 200, "body": {"outcome": "merged", "conflicts": ["a.rs"]}}),
-            ),
-        ]));
-        let (desk, result) = world(answers).await;
+    async fn only_a_mac_review_releases_the_hold_even_across_a_failed_read() {
+        let answers = [
+            json!({"status": 200, "body": {"task_run_id": "r9"}}),
+            json!({"status": 503, "body": {}}),
+            json!({"status": 200, "body": null}),
+        ];
+        let (desk, result) = world(Arc::new(Mutex::new(
+            answers
+                .into_iter()
+                .map(|answer| (format!("GET {PATH}"), answer))
+                .collect(),
+        )))
+        .await;
+        let first = result.refresh();
+        assert!(result.blocks_send());
+        first.await;
+        assert!(result.on_hold() && result.blocks_send());
+        let reading = result.refresh();
+        assert!(result.on_hold() && result.blocks_send());
+        reading.await;
+        assert!(result.on_hold() && result.blocks_send());
         result.refresh().await;
+        assert!(!result.on_hold() && !result.blocks_send());
+        let requests = desk.received("request");
+        assert_eq!(requests.len(), 3);
+        assert!(requests
+            .iter()
+            .all(|r| r.params["method"] == "GET" && r.params["path"] == PATH));
         assert_eq!(
-            result.view().state,
-            CloudResultState::Waiting {
-                task_run_id: "r9".into()
-            }
+            localize("Choose what to do with the cloud result"),
+            Some(text::HINT)
         );
-        result.choose(CloudResultChoice::Merge).await;
-        let sent = desk
-            .received("request")
-            .into_iter()
-            .find(|r| r.params["path"] == format!("{PATH}/resolution"))
-            .unwrap();
-        assert_eq!(
-            sent.params["body"],
-            json!({"task_run_id": "r9", "choice": "merge"})
-        );
-        let view = result.view();
-        assert_eq!(view.state, CloudResultState::Conflicts(vec!["a.rs".into()]));
-        assert_eq!(view.busy, None);
-        result.dismiss_conflicts();
-        assert_eq!(result.view().state, CloudResultState::None);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn nothing_waits_on_a_desktop_that_keeps_the_choice_and_a_refusal_is_worded() {
-        let answers = Arc::new(Mutex::new(vec![
-            (
-                format!("GET {PATH}"),
-                json!({"status": 200, "body": {"task_run_id": "r9"}}),
-            ),
-            (
-                format!("POST {PATH}/resolution"),
-                json!({"status": 400, "contentType": "text/plain", "text": "Cloud transfer failed: x"}),
-            ),
-        ]));
-        let (_desk, result) = world(answers).await;
-        result.refresh().await;
-        result.choose(CloudResultChoice::Keep).await;
-        let view = result.view();
-        assert!(matches!(view.state, CloudResultState::Waiting { .. }));
-        assert_eq!(
-            view.error.as_deref(),
-            Some("Could not exchange this session’s files with Cloud. Retry the turn.")
-        );
-        // The next read finds none (404): the card goes.
-        result.refresh().await;
-        assert_eq!(result.view().state, CloudResultState::None);
         assert_eq!(localize("disk full"), None);
     }
 }

@@ -947,6 +947,30 @@ mod settings_parity_tests {
     }
 
     #[test]
+    fn work_locations_use_the_same_names_in_settings_and_the_picker() {
+        use TranslationKey as T;
+        for (key, en, ja) in [
+            (
+                T::SettingsTabsCloudLocations,
+                "Cloud & locations",
+                "Cloud・接続先",
+            ),
+            (T::CloudLocationComputer, "This Mac", "この Mac"),
+            (T::CloudLocationCloud, "Cloud", "Cloud"),
+            (
+                T::CloudManageLocations,
+                "Manage locations…",
+                "接続先を管理…",
+            ),
+            (T::RemoteHostConnect, "Connect", "接続"),
+            (T::RemoteHostConnecting, "Connecting…", "接続中…"),
+        ] {
+            assert_eq!(Locale::En.original_text(key), en);
+            assert_eq!(Locale::Ja.original_text(key), ja);
+        }
+    }
+
+    #[test]
     fn settings_catalog_has_beta_move_color_and_diff_copy() {
         for key in [
             "betaFeaturesTitle",

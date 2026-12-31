@@ -802,9 +802,10 @@ impl ChroShell {
             crate::settings_view::SettingsSection::Plugins => {
                 self.append_plugins_accessibility(tree, content, key, bounds)
             }
-            crate::settings_view::SettingsSection::Connections => {
+            crate::settings_view::SettingsSection::Connections => {}
+            crate::settings_view::SettingsSection::CloudLocations => {
                 let hosts = if self.remote_hosts_enabled() {
-                    self.append_connections_settings_accessibility(tree, content, key, bounds);
+                    self.append_remote_hosts_accessibility(tree, content, key, bounds);
                     self.remote_hosts.registry.hosts().len()
                 } else {
                     0
@@ -1225,7 +1226,7 @@ impl ChroShell {
         }
     }
 
-    fn append_connections_settings_accessibility(
+    fn append_remote_hosts_accessibility(
         &self,
         tree: &mut crate::accessibility::SnapshotBuilder,
         parent: accesskit::NodeId,

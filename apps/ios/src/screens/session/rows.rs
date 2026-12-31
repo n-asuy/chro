@@ -943,28 +943,31 @@ fn error_card(
             ),
             cx,
         ))
-        .when_some(retry.filter(|_| screen.feed.is_some()), |card, prompt| {
-            card.child(
-                div()
-                    .id(SharedString::from(format!("retry-{}", entry.id)))
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(30.))
-                    .px(px(10.))
-                    .rounded(px(4.))
-                    .border_1()
-                    .border_color(alpha(p.destructive, 0.4))
-                    .text_style(TextStyle::new(13.).weight(500.))
-                    .text_color(p.destructive)
-                    .child(icon("refresh-cw", 14., p.destructive))
-                    .child("Retry")
-                    .on_click(
-                        cx.listener(move |this, _, window, cx| this.retry(prompt, window, cx)),
-                    ),
-            )
-        })
+        .when_some(
+            retry.filter(|_| screen.feed.is_some() && !screen.cloud_result.on_hold()),
+            |card, prompt| {
+                card.child(
+                    div()
+                        .id(SharedString::from(format!("retry-{}", entry.id)))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .h(px(30.))
+                        .px(px(10.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(alpha(p.destructive, 0.4))
+                        .text_style(TextStyle::new(13.).weight(500.))
+                        .text_color(p.destructive)
+                        .child(icon("refresh-cw", 14., p.destructive))
+                        .child("Retry")
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.retry(prompt, window, cx)),
+                        ),
+                )
+            },
+        )
         .into_any_element()
 }
 

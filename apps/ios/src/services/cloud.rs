@@ -136,16 +136,6 @@ impl CloudState {
     }
 }
 
-/// `ExecutionLocation.effective(cloudEnabled:)`: the chosen location while
-/// Cloud is enabled, else this computer.
-pub fn effective_location(chosen: ExecutionLocation, cloud_enabled: bool) -> ExecutionLocation {
-    if cloud_enabled {
-        chosen
-    } else {
-        ExecutionLocation::Computer
-    }
-}
-
 /// The active desktop's cloud sign-in. Clones share it.
 #[derive(Clone)]
 pub struct CloudAccess {
@@ -414,22 +404,24 @@ impl CloudAccess {
         });
     }
 
-    /// Where a new session runs, as the composer sends it: Cloud counts only
-    /// while it can be chosen, and a scratch chat runs here. The composer also
-    /// offers the location chip only while [`Self::is_available`].
+    /// Scratch chats stay on the Mac. Host availability is independent of Cloud sign-in.
     pub fn effective_location(
         &self,
         chosen: ExecutionLocation,
         is_scratch: bool,
     ) -> ExecutionLocation {
-        effective_location(chosen, self.is_available() && !is_scratch)
+        if is_scratch || (chosen == ExecutionLocation::Cloud && !self.is_available()) {
+            ExecutionLocation::Computer
+        } else {
+            chosen
+        }
     }
 
     /// Checks the sign-in before Cloud is chosen for a new session
     /// (execution-options-controls.tsx `selectCloud`): `None`, or why it may not be.
     pub async fn refusal_to_run_in_cloud(&self) -> Option<&'static str> {
         self.refresh().await;
-        (!self.inner.state.read(|s| s.signed_in)).then_some(text::SIGN_IN_FIRST)
+        (!self.is_available()).then_some(text::SIGN_IN_FIRST)
     }
 }
 

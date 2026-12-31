@@ -850,8 +850,7 @@ fn cloud_dispatch_does_not_need_a_timer_tick() {
     ));
     // Consume the interval's immediate first tick before opening the menu.
     runtime.settle();
-    let task = TaskId::from_uuid(Uuid::from_u128(101));
-    let path = format!("/rpc/cloud/sessions/{task}/agent-sign-in");
+    let path = "/rpc/cloud/vm";
     let sent = || {
         transport
             .requests
@@ -863,7 +862,7 @@ fn cloud_dispatch_does_not_need_a_timer_tick() {
     for revision in 1..=2 {
         api.request_cloud(CloudRequest {
             revision,
-            operation: CloudOperation::Agents(task),
+            operation: CloudOperation::Vm,
         });
         runtime.settle();
         assert_eq!(sent(), revision as usize);

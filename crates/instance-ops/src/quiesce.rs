@@ -24,6 +24,17 @@ pub enum QuiesceOutcome {
     Unknown,
 }
 
+impl From<QuiesceAcknowledgement> for QuiesceOutcome {
+    fn from(ack: QuiesceAcknowledgement) -> Self {
+        let running_runs = ack.running_runs;
+        if running_runs == 0 && ack.active_connections == 0 && ack.active_sign_ins == 0 {
+            Self::Settled
+        } else {
+            Self::Busy { running_runs }
+        }
+    }
+}
+
 impl QuiesceOutcome {
     /// Whether the machine can be stopped without losing work.
     pub fn safe_to_stop(&self) -> bool {
@@ -67,12 +78,7 @@ impl QuiesceRequest {
         let outcome = match self.post("/rpc/quiesce").send().await {
             Ok(response) if response.status().is_success() => {
                 match response.json::<QuiesceAcknowledgement>().await {
-                    Ok(QuiesceAcknowledgement {
-                        running_runs: 0, ..
-                    }) => QuiesceOutcome::Settled,
-                    Ok(QuiesceAcknowledgement { running_runs, .. }) => {
-                        QuiesceOutcome::Busy { running_runs }
-                    }
+                    Ok(ack) => ack.into(),
                     Err(_) => QuiesceOutcome::Unknown,
                 }
             }
@@ -119,6 +125,8 @@ mod tests {
             "not json",
             r#"{"running_runs":"invalid"}"#,
             r#"{"running_runs":0}"#,
+            r#"{"running_runs":0,"generation":1,"active_connections":null}"#,
+            r#"{"running_runs":0,"generation":1,"active_sign_ins":-1}"#,
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
@@ -137,6 +145,40 @@ mod tests {
             assert!(!outcome.safe_to_stop(), "body: {body}");
             assert_eq!(held.state(), QuiesceState::Unknown);
             server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn connections_and_sign_ins_each_prevent_settlement() {
+        use axum::{Json, Router, routing::post};
+        let held = Quiesced::new();
+        for (connections, sign_ins) in [(1, 0), (0, 1), (u32::MAX, 1), (0, 0)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let app = Router::new().route(
+                    "/rpc/quiesce",
+                    post(move || async move {
+                        Json(serde_json::json!({
+                            "running_runs": 0, "generation": 7,
+                            "active_connections": connections, "active_sign_ins": sign_ins
+                        }))
+                    }),
+                );
+                axum::serve(listener, app).await.unwrap();
+            });
+            let outcome = QuiesceRequest::new(format!("http://{address}"))
+                .run(&held)
+                .await;
+            server.abort();
+            if connections == 0 && sign_ins == 0 {
+                assert!(outcome.safe_to_stop());
+                assert_eq!(held.state(), QuiesceState::Settled);
+            } else {
+                assert!(!outcome.safe_to_stop());
+                assert_eq!(outcome, QuiesceOutcome::Busy { running_runs: 0 });
+                assert_eq!(held.state(), QuiesceState::Busy { running_runs: 0 });
+            }
         }
     }
 

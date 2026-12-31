@@ -1898,3 +1898,58 @@ fn a_finished_turn_leaves_trailing_errors_outside_and_folds_a_turn_without_an_an
         .collect();
     assert_eq!(keys, ["prompt", "work:c0", "foot"]);
 }
+
+#[gpui::test]
+fn a_held_result_requires_mac_review_before_the_draft_can_leave(cx: &mut TestAppContext) {
+    let desk = Desk::new();
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}"),
+        envelope(session_view("idle")),
+    );
+    let path = format!("/rpc/cloud/sessions/{SESSION_ID}");
+    desk.route(
+        &format!("GET {path}"),
+        json!({"status": 200, "body": {"location": "cloud"}}),
+    );
+    let waiting = format!("GET {path}/waiting-result");
+    desk.route(
+        &waiting,
+        json!({"status": 200, "body": {"task_run_id": "r1"}}),
+    );
+    let (screen, cx) = open_screen(cx, &desk);
+    wait_for(cx, &screen, "Mac review", |s| {
+        s.cloud_result.on_hold() && s.memory.location.as_deref() == Some("Cloud")
+    });
+    screen.update_in(cx, |s, window, cx| {
+        type_draft(s, "Next turn", cx);
+        s.submit(window, cx);
+        s.retry("retry", window, cx);
+        assert!(!s.is_submitting);
+        assert_eq!(draft(s, cx), "Next turn");
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("cloud-result-on-hold").is_some());
+    assert!(cx.debug_bounds("cloud-review-hint").is_some());
+    let messages = format!("/rpc/tasks/{SESSION_ID}/messages");
+    assert!(desk.requests("POST", &messages).is_empty());
+    assert!(desk
+        .requests("POST", &format!("/rpc/tasks/{SESSION_ID}/queue"))
+        .is_empty());
+    desk.route(&waiting, json!({"status": 200, "body": null}));
+    desk.route(
+        &format!("POST {messages}"),
+        json!({"status": 200, "body": {}}),
+    );
+    cx.executor().advance_clock(Duration::from_secs(6));
+    wait_for(cx, &screen, "Mac review completed", |s| {
+        !s.cloud_result.blocks_send()
+    });
+    assert!(cx.debug_bounds("cloud-result-on-hold").is_none());
+    screen.update_in(cx, |s, window, cx| s.submit(window, cx));
+    wait_for(cx, &screen, "next turn", |_| {
+        !desk.requests("POST", &messages).is_empty()
+    });
+    let sent = desk.requests("POST", &messages);
+    assert_eq!(sent[0].params["body"]["prompt"], "Next turn");
+    assert!(sent[0].params["body"].get("execution_location").is_none());
+}

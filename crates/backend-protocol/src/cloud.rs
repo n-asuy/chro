@@ -5,7 +5,10 @@ use crate::{RunId, TaskId};
 use serde::{Deserialize, Serialize};
 
 /// Where a session runs its next turn: this computer, Cloud, or a remote host.
-pub use server_contract::ExecutionLocation;
+pub use server_contract::{
+    CloudVmMonthlyUsage, CloudVmResizeRequest, CloudVmRevisionRequest, CloudVmSessionActivity,
+    CloudVmSessionSummary, CloudVmSize, CloudVmState, CloudVmView, ExecutionLocation,
+};
 
 /// What to do with a cloud result that waits for a choice.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]

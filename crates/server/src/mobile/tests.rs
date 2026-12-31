@@ -451,6 +451,61 @@ async fn localhost_preview_is_only_mounted_for_devices() {
 }
 
 #[tokio::test]
+async fn paired_phone_reads_registered_hosts_and_session_locations_without_write_scopes() {
+    use db::models::SessionLocation;
+    use server_contract::ExecutionLocation;
+
+    let mut device = device_granted(false, &[]).await;
+    device.declare().await;
+    device.app.isolate_remote_hosts();
+    let url = test_support::fake_remote_host("sk-phone", "done").await;
+    let host = device
+        .app
+        .state
+        .runtime()
+        .remote_hosts()
+        .add("Build box", &url, "sk-phone")
+        .await
+        .unwrap();
+    let listed = device.request("GET", "/rpc/remote-hosts", json!({})).await;
+    assert_eq!(listed["status"], 200, "{listed}");
+    assert_eq!(listed["body"], json!([host]));
+    let aliases = device
+        .call(
+            "request",
+            json!({"method":"GET","path":"/rpc/remote-hosts","query":{"source":"ssh_config"}}),
+        )
+        .await;
+    assert_eq!(aliases["error"]["code"], "forbidden", "{aliases}");
+
+    let project = device.app.project("repo").await;
+    let task = device.app.task(&project, "Location").await;
+    let path = format!("/rpc/cloud/sessions/{}", task.id);
+    for location in [
+        ExecutionLocation::Computer,
+        ExecutionLocation::Cloud,
+        ExecutionLocation::RemoteHost(host.id),
+    ] {
+        SessionLocation::set(device.app.pool(), task.id, location)
+            .await
+            .unwrap();
+        let reply = device.request("GET", &path, json!({})).await;
+        assert_eq!(
+            reply,
+            json!({"status":200,"body":{"location":location.to_string()}})
+        );
+    }
+    let refused = device
+        .request(
+            "POST",
+            &format!("{path}/waiting-result/resolution"),
+            json!({"body":{"task_run_id":Uuid::nil(),"choice":"keep"}}),
+        )
+        .await;
+    assert_eq!(refused["status"], 403, "{refused}");
+}
+
+#[tokio::test]
 async fn endpoints_off_the_allowlist_are_forbidden_and_never_run() {
     let mut device = declared_device().await;
     for (method, path) in [
@@ -466,6 +521,17 @@ async fn endpoints_off_the_allowlist_are_forbidden_and_never_run() {
             "/rpc/mobile/screen/00000000-0000-0000-0000-000000000000",
         ),
         ("POST", "/rpc/events/ui"),
+        ("POST", "/rpc/remote-hosts"),
+        ("PATCH", "/rpc/remote-hosts/host"),
+        ("DELETE", "/rpc/remote-hosts/host"),
+        ("POST", "/rpc/remote-hosts/host/check"),
+        ("POST", "/rpc/remote-hosts/turns/run/reconnect"),
+        ("GET", "/rpc/cloud/vm"),
+        ("POST", "/rpc/cloud/vm/wake"),
+        ("POST", "/rpc/cloud/vm/sleep"),
+        ("POST", "/rpc/cloud/vm/resize"),
+        ("POST", "/rpc/cloud/vm/reset"),
+        ("POST", "/rpc/cloud/vm/agent-sign-in/codex/start"),
         ("POST", "/v1/projects"),
         ("GET", "/rpc/filesystem/workspace-entries"),
         ("PUT", "/rpc/filesystem/workspace-file"),

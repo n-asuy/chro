@@ -16,7 +16,7 @@
 //! for processes on the host: `/rpc/executor/launch-settings`; their question
 //! tool half is `/rpc/executor/question-tool`), the cloud session transport
 //! (`/rpc/cloud/repositories/*`, `/rpc/cloud/runs/*`, `/git/*`; the sign-in
-//! and the choice about a session's waiting cloud result are listed), creating
+//! and session location and waiting-result reads are listed), creating
 //! and deleting automations (the phone runs, pauses and resumes them), and the
 //! pairing API itself (`/rpc/mobile/*`).
 //!
@@ -176,6 +176,7 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(POST, "/rpc/task-runs/:id/fork", Conversation),
     allow(POST, "/rpc/tasks/:id/delegate", Conversation),
     // Composer.
+    allow(GET, "/rpc/remote-hosts", Composer),
     allow(POST, "/rpc/tasks/:id/messages", Composer),
     allow(POST, "/rpc/tasks/:id/queue", Composer),
     allow(PUT, "/rpc/tasks/:id/queue", Composer),
@@ -212,14 +213,14 @@ pub(crate) const ALLOWLIST: &[Allowed] = &[
     allow(GET, "/rpc/executor/models", Composer),
     allow(GET, "/rpc/executor/pi/models", Composer),
     allow(GET, "/rpc/executor/antigravity/models", Composer),
-    // A cloud result kept aside because the session's files changed while
-    // its turn ran: the session takes no new turn until one of the three
-    // choices is made, and every choice keeps both sides under a ref.
+    // The phone displays the session location and any waiting result.
+    allow(GET, "/rpc/cloud/sessions/:task_id", Conversation),
     allow(
         GET,
         "/rpc/cloud/sessions/:task_id/waiting-result",
         Conversation,
     ),
+    // Preserve the existing handler's HTTP 403 for older phone clients.
     allow(
         POST,
         "/rpc/cloud/sessions/:task_id/waiting-result/resolution",
@@ -412,6 +413,7 @@ mod tests {
         "/rpc/executor/launch-settings",
         "/rpc/cloud/repositories",
         "/rpc/cloud/runs",
+        "/rpc/cloud/vm",
         "/git/",
         "/rpc/quiesce",
         "/rpc/resume",
@@ -435,13 +437,22 @@ mod tests {
         );
     }
 
-    /// A phone signs the host in to cloud and out of it, and makes the choice
-    /// a waiting cloud result asks for (every choice keeps both sides under a
-    /// ref, and the session can take no turn until it is made). The session
-    /// transport between two servers (state pushes, remote runs, results) is
-    /// not a phone's, and neither is a session's move.
     #[test]
-    fn only_the_sign_in_and_the_result_choice_are_listed_under_cloud() {
+    fn execution_targets_only_expose_the_host_list_and_session_location() {
+        let hosts: Vec<_> = ALLOWLIST
+            .iter()
+            .filter(|entry| entry.template.starts_with("/rpc/remote-hosts"))
+            .map(|entry| (&entry.method, entry.template, entry.surface))
+            .collect();
+        assert_eq!(hosts, [(&GET, "/rpc/remote-hosts", Composer)]);
+        assert_eq!(
+            entry(&GET, "/rpc/cloud/sessions/:task_id").unwrap().surface,
+            Conversation
+        );
+    }
+
+    #[test]
+    fn cloud_routes_cover_sign_in_location_and_waiting_result() {
         let listed: Vec<String> = ALLOWLIST
             .iter()
             .filter(|entry| entry.template.starts_with("/rpc/cloud"))
@@ -450,6 +461,7 @@ mod tests {
         assert_eq!(
             listed,
             [
+                "GET /rpc/cloud/sessions/:task_id",
                 "GET /rpc/cloud/sessions/:task_id/waiting-result",
                 "POST /rpc/cloud/sessions/:task_id/waiting-result/resolution",
                 "GET /rpc/cloud/status",

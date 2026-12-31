@@ -13,6 +13,8 @@ pub mod mcp_config;
 pub mod normalization;
 pub mod process;
 pub mod profile;
+#[cfg(unix)]
+pub mod sandbox;
 pub mod session_files;
 pub mod session_title;
 pub mod shell;

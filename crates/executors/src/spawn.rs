@@ -26,6 +26,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use command_group::AsyncGroupChild;
+
 use crate::executors::ExecutorError;
 
 use crate::{command::CommandParts, env::EnvPolicy};
@@ -61,6 +63,63 @@ impl StdioPlan {
     }
 }
 
+pub(crate) fn cloud_guest() -> bool {
+    std::env::var_os("CHRO_CLOUD_STATE_ROOT").is_some()
+        || std::env::var_os("CHRO_CLOUD_GUEST_SANDBOX").is_some_and(|v| v != "0")
+}
+
+/// Keep host-only resources with the process group, including when ownership
+/// moves from the CLI adapter to the runtime.
+pub struct AgentChild {
+    group: AsyncGroupChild,
+    #[cfg(unix)]
+    pub(crate) sandbox: Option<crate::sandbox::Lease>,
+}
+
+impl From<AsyncGroupChild> for AgentChild {
+    fn from(group: AsyncGroupChild) -> Self {
+        Self {
+            group,
+            #[cfg(unix)]
+            sandbox: None,
+        }
+    }
+}
+
+impl std::ops::Deref for AgentChild {
+    type Target = AsyncGroupChild;
+
+    fn deref(&self) -> &Self::Target {
+        &self.group
+    }
+}
+
+impl std::ops::DerefMut for AgentChild {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.group
+    }
+}
+
+impl AgentChild {
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = self.group.wait().await?;
+        #[cfg(unix)]
+        if let Some(lease) = self.sandbox.take() {
+            lease.finish(status)?;
+        }
+        Ok(status)
+    }
+
+    pub async fn wait_with_output(self) -> std::io::Result<std::process::Output> {
+        let output = self.group.wait_with_output().await?;
+        #[cfg(unix)]
+        if let Some(lease) = self.sandbox {
+            lease.finish(output.status)?;
+        }
+        Ok(output)
+    }
+}
+
 /// Resolve a manifest-backed command (or an explicit base-command override)
 /// and start it through the only executor process-creation boundary.
 pub async fn spawn_agent(
@@ -68,9 +127,13 @@ pub async fn spawn_agent(
     cwd: Option<&std::path::Path>,
     env: EnvPolicy,
     stdio: StdioPlan,
-) -> Result<command_group::AsyncGroupChild, ExecutorError> {
+) -> Result<AgentChild, ExecutorError> {
+    #[cfg(unix)]
+    if cloud_guest() {
+        return crate::sandbox::spawn(command.into_guest_invocation(), cwd, env, stdio).await;
+    }
     let invocation = command.into_executable().await?;
-    spawn_resolved(invocation, cwd, env, stdio)
+    spawn_resolved(invocation, cwd, env, stdio).map(AgentChild::from)
 }
 
 /// Already-known executables, used by login-shell discovery to avoid calling
@@ -81,6 +144,12 @@ pub(crate) fn spawn_resolved(
     env: EnvPolicy,
     stdio: StdioPlan,
 ) -> Result<command_group::AsyncGroupChild, ExecutorError> {
+    if cloud_guest() {
+        return Err(std::io::Error::other(
+            "cloud sandbox requires a session, direct process execution refused",
+        )
+        .into());
+    }
     let executable = invocation.program;
     let invocation = prepare_invocation(executable.clone(), invocation.args)?;
     let mut command = process::tokio_command(&invocation.program);

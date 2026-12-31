@@ -108,6 +108,7 @@ impl LocalContainerService {
             .bind(&instance.id).bind(&instance.endpoint).bind(run.task_id).execute(self.db.pool()).await?;
         let base = &instance.endpoint;
         let session = run.task_id;
+        let guest = client.session(base, session);
         let workspace = params.workspace_path.as_path();
         // From here until the result is back, the checkout is the machine's.
         let _hold = self.hold_for_cloud(workspace);
@@ -155,9 +156,8 @@ impl LocalContainerService {
                 .await?;
                 match file {
                     Ok(file) => {
-                        client
+                        guest
                             .request(
-                                base,
                                 Method::PUT,
                                 &format!("/rpc/cloud/sessions/{session}/agent-session"),
                                 Some(json!(file)),
@@ -174,7 +174,7 @@ impl LocalContainerService {
                 }
             }
         }
-        let started: Value = client.json(base, Method::POST, &format!("/rpc/cloud/repositories/{}/start", run.task_id), Some(json!({
+        let started: Value = guest.json(Method::POST, &format!("/rpc/cloud/repositories/{}/start", run.task_id), Some(json!({
             "prompt": params.prompt, "executor_profile_id": profile, "resume_session_id": params.resume_session_id,
             "snapshot": snapshot_ref,
         }))).await?;
@@ -198,9 +198,8 @@ impl LocalContainerService {
         loop {
             if stop.is_cancelled() && !stop_sent {
                 stop_sent = true;
-                client
+                guest
                     .request(
-                        base,
                         Method::POST,
                         &format!("/rpc/task-runs/{remote_id}/cancel"),
                         Some(json!({})),
@@ -208,7 +207,7 @@ impl LocalContainerService {
                     .await?;
             }
             let snapshot_path = format!("/rpc/cloud/runs/{remote_id}/snapshot?cursor={cursor}");
-            let snapshot: Snapshot = client.json(base, Method::GET, &snapshot_path, None).await?;
+            let snapshot: Snapshot = guest.json(Method::GET, &snapshot_path, None).await?;
             for entry in &snapshot.logs {
                 if !matches!(entry, LogEntry::Finished) {
                     log.record(entry.clone()).await;
@@ -219,9 +218,8 @@ impl LocalContainerService {
                 if !pending.insert(approval.approval_id.clone()) {
                     continue;
                 }
-                let detail: Value = client
+                let detail: Value = guest
                     .json(
-                        base,
                         Method::GET,
                         &format!("/rpc/approvals/{}", approval.approval_id),
                         None,
@@ -254,8 +252,8 @@ impl LocalContainerService {
                         }
                         let body = json!({"status": answer.status, "answers": answer.answers, "responded_by": {"kind": "user"}});
                         if let Err(error) = client
+                            .session(&base, session)
                             .request(
-                                &base,
                                 Method::POST,
                                 &format!("/rpc/approvals/{}/respond", approval.approval_id),
                                 Some(body),
@@ -275,9 +273,8 @@ impl LocalContainerService {
                 )
             {
                 // Fetched even after a failure: what the agent did stays reviewable.
-                let answer: Value = client
+                let answer: Value = guest
                     .json(
-                        base,
                         Method::POST,
                         &format!("/rpc/cloud/runs/{remote_id}/result"),
                         Some(json!({})),
@@ -401,10 +398,11 @@ impl LocalContainerService {
             let path = format!(
                 "/rpc/cloud/sessions/{}/agent-session?agent={agent}&id={}",
                 run.task_id,
-                urlencoding_component(resume)
+                cloud::urlencoding_component(resume)
             );
             let response = client
-                .request(&instance.endpoint, Method::GET, &path, None)
+                .session(&instance.endpoint, run.task_id)
+                .request(Method::GET, &path, None)
                 .await;
             match response {
                 Ok(response) => anyhow::Ok(Some(response.json::<SessionFile>().await?)),
@@ -490,18 +488,6 @@ async fn bring_lfs_objects(
         }
     }
     Ok(())
-}
-
-fn urlencoding_component(value: &str) -> String {
-    value
-        .bytes()
-        .map(|byte| match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (byte as char).to_string()
-            }
-            _ => format!("%{byte:02X}"),
-        })
-        .collect()
 }
 
 /// What to do with a cloud result that came back to a checkout which had
@@ -652,10 +638,10 @@ impl LocalContainerService {
                     return None;
                 }
                 tokio::time::sleep(Duration::from_millis(500)).await;
-                let mapping = sqlx::query_as::<_, (Option<String>, Option<String>)>("SELECT r.executor_job_id, l.endpoint FROM task_runs r JOIN session_execution_locations l ON l.task_id = r.task_id WHERE r.id = ?")
+                let mapping = sqlx::query_as::<_, (Option<String>, Option<String>, Uuid)>("SELECT r.executor_job_id, l.endpoint, r.task_id FROM task_runs r JOIN session_execution_locations l ON l.task_id = r.task_id WHERE r.id = ?")
                     .bind(run_id).fetch_optional(&pool).await;
-                let (remote_id, endpoint) = match mapping {
-                    Ok(Some((Some(remote_id), Some(endpoint)))) => (remote_id, endpoint),
+                let (remote_id, endpoint, session) = match mapping {
+                    Ok(Some((Some(remote_id), Some(endpoint), session))) => (remote_id, endpoint, session),
                     Ok(_) => {
                         let terminal: Option<RunStatus> = sqlx::query_scalar("SELECT status FROM task_runs WHERE id = ?").bind(run_id).fetch_optional(&pool).await.ok().flatten();
                         let done = matches!(terminal, None | Some(RunStatus::Failed | RunStatus::Cancelled | RunStatus::Completed));
@@ -665,8 +651,8 @@ impl LocalContainerService {
                     Err(error) => return Some((stream::iter(vec![Err(std::io::Error::other(error.to_string()))]), (client, pool, true))),
                 };
                 let result = client
+                    .session(&endpoint, session)
                     .json::<Value>(
-                        &endpoint,
                         Method::GET,
                         &format!("/rpc/cloud/runs/{remote_id}/diff"),
                         None,

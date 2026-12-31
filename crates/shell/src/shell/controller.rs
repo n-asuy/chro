@@ -3591,6 +3591,17 @@ impl ChroShell {
         else {
             return false;
         };
+        if task_id
+            .and_then(|id| self.cloud.notices.get(&id))
+            .is_some_and(|notice| {
+                matches!(
+                    notice.view(),
+                    crate::cloud_sessions::NoticeView::Waiting { .. }
+                )
+            })
+        {
+            return false;
+        }
         let waiting = task_id.map_or(0, |task_id| self.api.session_queue(task_id).len());
         let intent = domain_rules::queue::composer_submit_intent(
             task_id.is_some(),
@@ -5908,9 +5919,12 @@ impl ChroShell {
                 }
             }
             SettingsSection::Plugins => self.load_plugins(refresh_agents, cx),
-            SettingsSection::Connections => {
+            SettingsSection::CloudLocations => {
                 // Entering the section probes every host again.
                 if refresh_agents {
+                    self.cloud.menu = None;
+                    self.cloud.vm.confirm = None;
+                    self.refresh_cloud_vm(cx);
                     self.ensure_remote_hosts_loaded();
                     self.refresh_resident_backend(cx);
                 }
@@ -5934,6 +5948,7 @@ impl ChroShell {
             }
             SettingsSection::Appearance
             | SettingsSection::Editor
+            | SettingsSection::Connections
             | SettingsSection::Notifications => {}
         }
     }
@@ -7245,6 +7260,49 @@ impl ChroShell {
         cx.stop_propagation();
     }
 
+    pub(super) fn dismiss_conversation_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.conversation_views.expanded_svg.is_some() {
+            self.close_svg(window, cx);
+        } else if self.conversation_views.table_modal.take().is_some()
+            || self.conversation_views.expanded_mermaid.take().is_some()
+        {
+            cx.notify();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn dismiss_workspace_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.resident.quit_confirm.take().is_some() {
+            cx.notify();
+        } else if self.resident.stop_confirm {
+            self.close_resident_stop_confirm(cx);
+        } else if self.issues.dialog_open() {
+            self.close_account_dialog(cx);
+        } else if self.issues.picker_open() {
+            self.handle_issue_picker_key("escape", false, window, cx);
+        } else if self.automations.dialog.is_some() {
+            self.escape_automation_dialog(cx);
+        } else if self.settings_state.settings_modal_open {
+            self.handle_settings_escape(window, cx);
+        } else if self.remote_hosts.dialog.is_some() {
+            self.close_remote_host_dialog(cx);
+        } else if self.remote_hosts.row_menu.take().is_some()
+            || self.automations.row_menu.take().is_some()
+            || self.automations.chip_menu.take().is_some()
+        {
+            cx.notify();
+        } else {
+            return self.dismiss_conversation_modal(window, cx);
+        }
+        true
+    }
+
     pub(super) fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -7294,6 +7352,11 @@ impl ChroShell {
             return;
         }
         if self.handle_blocking_confirmation_key(&key, window, cx) {
+            return;
+        }
+        if key == "escape" && self.dismiss_workspace_overlay(window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         if self.issues.picker_open()
@@ -7409,12 +7472,6 @@ impl ChroShell {
             )
         {
             self.diff_reveal = None;
-        }
-        if key == "escape" && self.conversation_views.expanded_mermaid.take().is_some() {
-            cx.notify();
-            window.prevent_default();
-            cx.stop_propagation();
-            return;
         }
         if key == "escape" {
             if let Some(tab_id) = self.references_popover.take() {
@@ -9848,6 +9905,32 @@ mod new_session_tests {
                 .map(|tab| tab.id)
                 .expect("the Home tab")
         })
+    }
+
+    #[gpui::test]
+    fn workspace_escape_closes_overlays_from_root_focus(cx: &mut gpui::TestAppContext) {
+        let (shell, mut cx) = opened_window(cx);
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.open_settings(cx);
+                shell.resident.stop_confirm = true;
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focus = shell.read(cx).focus.clone();
+            focus.focus(window, cx);
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, cx| {
+            let shell = shell.read(cx);
+            assert!(!shell.resident.stop_confirm);
+            assert!(shell.settings_state.settings_modal_open);
+            let focus = shell.focus.clone();
+            focus.focus(window, cx);
+        });
+        cx.simulate_keystrokes("escape");
+        assert!(!cx.update(|_, cx| shell.read(cx).settings_state.settings_modal_open));
     }
 
     #[gpui::test]

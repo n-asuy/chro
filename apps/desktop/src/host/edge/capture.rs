@@ -31,6 +31,17 @@ pub fn gesture(gesture: ::shell::edge::option_tap::OptionGesture, cx: &mut App) 
     let _ = (gesture, cx);
 }
 
+pub fn is_open() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        CAPTURE.with(|slot| slot.get().is_some())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 pub fn listening(cx: &App) -> bool {
     #[cfg(target_os = "macos")]
     {

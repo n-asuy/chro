@@ -16,6 +16,8 @@ pub use plugins::RuleMatch;
 mod automations;
 mod catalog;
 mod cbase;
+mod cloud_vm;
+pub use cloud_vm::*;
 mod config;
 mod diagnostics;
 mod directory_map;

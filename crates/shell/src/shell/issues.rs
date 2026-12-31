@@ -774,7 +774,7 @@ impl ChroShell {
         cx.notify();
     }
 
-    fn close_account_dialog(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_account_dialog(&mut self, cx: &mut Context<Self>) {
         self.issues.dialog = None;
         cx.notify();
     }

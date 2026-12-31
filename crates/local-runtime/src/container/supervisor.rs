@@ -214,6 +214,8 @@ impl RunSupervisor {
         Ok(server_contract::QuiesceAcknowledgement {
             running_runs: u32::try_from(runs.len()).unwrap_or(u32::MAX),
             generation,
+            active_connections: 0,
+            active_sign_ins: 0,
         })
     }
 

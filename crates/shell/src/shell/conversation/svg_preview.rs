@@ -498,7 +498,7 @@ impl ChroShell {
         true
     }
 
-    fn close_svg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(in crate::shell) fn close_svg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(previous) = self
             .conversation_views
             .expanded_svg

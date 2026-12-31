@@ -109,7 +109,7 @@ mod tests {
 
     #[test]
     fn an_agent_page_opens_once_only_for_a_locally_started_flow() {
-        let mut machine = CloudMachine::default();
+        let mut machine = SharedVm::default();
         let agent = AgentStatus {
             agent: "claude".into(),
             signed_in: false,
@@ -134,10 +134,69 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_is_bound_to_the_snapshot_and_its_permissions() {
+        let mut vm = SharedVm::default();
+        let mut view = CloudVmView {
+            state: CloudVmState::Ready,
+            revision: 8,
+            can_reset: true,
+            ..Default::default()
+        };
+        vm.apply(view.clone());
+        let confirmed = Some(VmConfirm::Reset { acknowledged: true });
+        vm.confirm = confirmed;
+        view.monthly_usage.used_seconds += 1;
+        vm.apply(view.clone());
+        assert_eq!(vm.confirm, confirmed);
+        view.revision += 1;
+        vm.apply(view.clone());
+        assert_eq!(vm.confirm, None);
+        vm.confirm = confirmed;
+        view.can_reset = false;
+        vm.apply(view);
+        assert_eq!(vm.confirm, None);
+    }
+
+    #[test]
     fn local_sessions_never_offer_the_cloud_machine_menu() {
-        let machine = CloudMachine::default();
+        let machine = SessionLocation::default();
         assert!(!machine.cloud());
-        assert!(!machine.needs_sign_in());
+    }
+
+    #[test]
+    fn vm_polling_and_attention_are_scoped_to_live_state_and_selected_agent() {
+        let mut vm = SharedVm::default();
+        let mut view = CloudVmView {
+            state: CloudVmState::Ready,
+            agents: Some(vec![
+                serde_json::json!({"agent":"claude","signed_in":true}),
+                serde_json::json!({"agent":"codex","signed_in":false}),
+            ]),
+            ..Default::default()
+        };
+        vm.apply(view.clone());
+        assert!(vm.needs_sign_in("codex"));
+        assert!(!vm.needs_sign_in("claude"));
+        assert!(!vm.polling());
+        vm.confirm = Some(VmConfirm::Reset { acknowledged: true });
+        for state in [
+            CloudVmState::Starting,
+            CloudVmState::Resizing,
+            CloudVmState::Stopping,
+        ] {
+            view.state = state;
+            vm.apply(view.clone());
+            assert!(vm.polling());
+            assert!(!vm.needs_sign_in("codex"));
+            assert_eq!(vm.confirm, None);
+        }
+        view.state = CloudVmState::Sleeping;
+        vm.apply(view);
+        assert!(!vm.polling());
+        assert!(vm.agents.is_none());
+        vm.clear();
+        assert!(vm.view.is_none());
+        assert_ne!(vm.generation, 0);
     }
 
     fn waiting(run: u128) -> CloudWaitingResult {
@@ -278,7 +337,7 @@ mod tests {
 
     #[test]
     fn the_location_menu_shows_nothing_until_the_location_is_known() {
-        let mut machine = CloudMachine::default();
+        let mut machine = SessionLocation::default();
         assert_eq!(machine.location, None);
         machine.set_location(ExecutionLocation::Computer);
         assert_eq!(machine.location, Some(ExecutionLocation::Computer));
@@ -287,7 +346,7 @@ mod tests {
 
     #[test]
     fn a_session_moves_to_cloud_and_back_between_turns() {
-        let mut machine = CloudMachine::default();
+        let mut machine = SessionLocation::default();
         machine.set_location(ExecutionLocation::Computer);
         assert_eq!(
             machine.begin_move(ExecutionLocation::Cloud, false, false),
@@ -307,12 +366,11 @@ mod tests {
         };
         assert!(machine.apply_move(revision, ExecutionLocation::Computer, Ok(())));
         assert!(!machine.cloud());
-        assert!(machine.agents.is_none());
     }
 
     #[test]
     fn a_session_does_not_move_during_a_turn_or_to_cloud_with_a_local_agent() {
-        let mut machine = CloudMachine::default();
+        let mut machine = SessionLocation::default();
         machine.set_location(ExecutionLocation::Computer);
         assert_eq!(
             machine.begin_move(ExecutionLocation::Cloud, true, false),
@@ -327,7 +385,7 @@ mod tests {
 
     #[test]
     fn a_failed_move_stays_put_and_explains_why() {
-        let mut machine = CloudMachine::default();
+        let mut machine = SessionLocation::default();
         machine.set_location(ExecutionLocation::Computer);
         let MoveStart::Request(revision) =
             machine.begin_move(ExecutionLocation::Cloud, false, false)
@@ -369,7 +427,9 @@ mod tests {
     }
 }
 
-use server_contract::{AgentSignInStatus as AgentStatus, CloudStatus};
+use server_contract::{
+    AgentSignInStatus as AgentStatus, CloudStatus, CloudVmSize, CloudVmState, CloudVmView,
+};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessAction {
     /// Passive startup/periodic status: respect the persisted beta switch.
@@ -479,21 +539,17 @@ pub enum MoveStart {
     Request(u64),
 }
 
-/// A started session's place to run and, when that is Cloud, its machine.
+/// The session location and screen route remain task-specific.
 #[derive(Default)]
-pub struct CloudMachine {
+pub struct SessionLocation {
     /// Unknown until the server answers; the location menu waits for it.
     pub location: Option<ExecutionLocation>,
     pub moving: Option<ExecutionLocation>,
     pub move_error: Option<T>,
     move_revision: u64,
-    pub agents: Option<Vec<AgentStatus>>,
-    pub open_pages: HashSet<String>,
-    pub error: Option<String>,
     pub opening_screen: bool,
-    pub revision: u64,
 }
-impl CloudMachine {
+impl SessionLocation {
     pub fn cloud(&self) -> bool {
         self.location == Some(ExecutionLocation::Cloud)
     }
@@ -536,27 +592,96 @@ impl CloudMachine {
         match result {
             Ok(()) => {
                 self.location = Some(to);
-                // Another machine, or none: what was known about its agents
-                // no longer holds.
-                self.agents = None;
-                self.error = None;
             }
             Err(error) => self.move_error = Some(localized_key(&error, T::CloudErrorFailed)),
         }
         true
     }
-    pub fn needs_sign_in(&self) -> bool {
-        self.agents
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VmConfirm {
+    Sleep,
+    Reset { acknowledged: bool },
+    Resize(CloudVmSize),
+}
+
+#[derive(Default)]
+pub struct SharedVm {
+    pub view: Option<CloudVmView>,
+    pub agents: Option<Vec<AgentStatus>>,
+    pub open_pages: HashSet<String>,
+    pub confirm: Option<VmConfirm>,
+    pub error: Option<T>,
+    pub copied: Option<String>,
+    // Local request generation is independent of the control plane revision.
+    pub generation: u64,
+    pub pending: bool,
+    pub refresh_after: bool,
+}
+
+impl SharedVm {
+    pub fn clear(&mut self) {
+        *self = Self {
+            generation: self.generation + 1,
+            ..Self::default()
+        };
+    }
+
+    pub fn needs_sign_in(&self, agent: &str) -> bool {
+        self.view
             .as_ref()
-            .is_some_and(|agents| agents.iter().any(|a| !a.signed_in))
-    }
-    pub fn polling(&self) -> bool {
-        self.agents.as_ref().is_some_and(|agents| {
-            agents
+            .is_some_and(|v| v.state == CloudVmState::Ready)
+            && self
+                .agents
                 .iter()
-                .any(|a| a.flow.as_ref().is_some_and(|f| f.in_progress()))
-        })
+                .flatten()
+                .any(|a| a.agent == agent && !a.signed_in)
     }
+
+    pub fn polling(&self) -> bool {
+        self.view.as_ref().is_some_and(|v| {
+            matches!(
+                v.state,
+                CloudVmState::Starting | CloudVmState::Stopping | CloudVmState::Resizing
+            )
+        }) || self
+            .agents
+            .iter()
+            .flatten()
+            .any(|a| a.flow.as_ref().is_some_and(|f| f.in_progress()))
+    }
+
+    pub fn apply(&mut self, view: CloudVmView) -> Vec<String> {
+        if self.view.as_ref().is_none_or(|old| {
+            old.revision != view.revision
+                || old.instance_id != view.instance_id
+                || old.state != view.state
+                || old.can_sleep != view.can_sleep
+                || old.can_reset != view.can_reset
+                || old.sessions != view.sessions
+        }) {
+            self.confirm = None;
+        }
+        let agents = view
+            .agents
+            .as_ref()
+            .filter(|_| view.state == CloudVmState::Ready)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| serde_json::from_value(row.clone()).ok())
+                    .collect()
+            });
+        self.view = Some(view);
+        if let Some(agents) = agents {
+            self.apply_agents(agents)
+        } else {
+            self.agents = None;
+            self.open_pages.clear();
+            Vec::new()
+        }
+    }
+
     pub fn apply_agents(&mut self, agents: Vec<AgentStatus>) -> Vec<String> {
         let mut urls = Vec::new();
         for agent in &agents {
@@ -570,6 +695,11 @@ impl CloudMachine {
                 }
             }
         }
+        self.open_pages.retain(|name| {
+            agents
+                .iter()
+                .any(|a| &a.agent == name && a.flow.as_ref().is_some_and(|f| f.in_progress()))
+        });
         self.agents = Some(agents);
         urls
     }
@@ -608,10 +738,13 @@ impl CloudResultNotice {
             return None;
         }
         self.turns = Some(key);
+        Some(self.refresh())
+    }
+    pub fn refresh(&mut self) -> u64 {
         self.revision += 1;
         self.waiting = None;
         self.error = None;
-        Some(self.revision)
+        self.revision
     }
     pub fn apply_waiting(
         &mut self,
@@ -689,13 +822,14 @@ pub fn cloud_option_hint(locale: ui_core::i18n::Locale, local_only_agent: Option
 #[derive(Default)]
 pub struct CloudUi {
     pub access: CloudAccess,
-    pub machines: HashMap<backend_protocol::TaskId, CloudMachine>,
+    pub vm: SharedVm,
+    pub session_locations: HashMap<backend_protocol::TaskId, SessionLocation>,
     pub notices: HashMap<backend_protocol::TaskId, CloudResultNotice>,
     pub locations: HashMap<workspace::TabId, ExecutionLocation>,
     pub menu: Option<backend_protocol::TaskId>,
+    pub menu_height: f32,
     pub location_menu: Option<backend_protocol::TaskId>,
-    pub codes:
-        HashMap<(backend_protocol::TaskId, String), gpui::Entity<crate::prompt_input::PromptInput>>,
+    pub codes: HashMap<String, gpui::Entity<crate::prompt_input::PromptInput>>,
     pub started: bool,
     pub copied: bool,
 }
@@ -855,13 +989,17 @@ mod message_tests {
                 "Cloud result on hold",
                 "保留中のクラウドの結果",
             ),
-            (T::CloudResultMerge, "Merge", "マージする"),
-            (T::CloudResultReplace, "Use the result", "結果を使う"),
             (
-                T::CloudResultKeep,
-                "Keep the changes made here",
-                "このコンピュータでの変更を残す",
+                T::CloudResultMerge,
+                "Merge the result with my changes",
+                "手元の変更と結果をマージ",
             ),
+            (
+                T::CloudResultReplace,
+                "Replace with the result",
+                "結果で置き換え",
+            ),
+            (T::CloudResultKeep, "Keep my changes", "手元を残す"),
             (T::CloudResultDismiss, "Dismiss", "閉じる"),
             (
                 T::CloudAgentComputerOnly,

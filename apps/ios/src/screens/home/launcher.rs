@@ -249,8 +249,13 @@ fn send(
     cx.spawn(async move |cx| {
         let result = task.await;
         let _ = handle.update(cx, |_, window, cx| match result {
-            Ok((session, runtime)) => {
-                crate::screens::session::remember_start(&session.id, runtime, cx);
+            Ok(session) => {
+                crate::screens::session::remember_start(
+                    &session.id,
+                    session.runtime,
+                    session.location,
+                    cx,
+                );
                 workspace
                     .update(cx, |w, cx| w.session_started(&session.id, cx))
                     .ok();

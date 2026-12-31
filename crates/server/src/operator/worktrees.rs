@@ -58,6 +58,12 @@ pub(crate) async fn list(
     }))
 }
 
+// Use the same filesystem identity as the owner lookup (including Windows
+// short names). Path comparison still handles mixed separators if absent.
+fn identity(path: &str) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path))
+}
+
 /// Which of `wanted` (every worktree when empty) may go: only worktrees of
 /// this server's sessions that have all ended. One no session here knows is
 /// never removed: the worktree directory is shared by every chro profile and
@@ -70,21 +76,26 @@ fn select(entries: &[WorktreeEntryInfo], wanted: &[String]) -> (Vec<String>, Vec
     let chosen: Vec<Result<&WorktreeEntryInfo, SkippedWorktree>> = if wanted.is_empty() {
         entries.iter().map(Ok).collect()
     } else {
+        let by_path: HashMap<_, _> = entries
+            .iter()
+            .map(|entry| (identity(&entry.path), entry))
+            .collect();
         wanted
             .iter()
             .map(|path| {
-                let trimmed = path.trim_end_matches('/');
-                entries
-                    .iter()
-                    .find(|entry| entry.path == trimmed)
+                by_path
+                    .get(&identity(path))
+                    .copied()
                     .ok_or_else(|| skip(path, "not a worktree chro made"))
             })
             .collect()
     };
     let mut removable = Vec::new();
     let mut skipped = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for choice in chosen {
         match choice {
+            Ok(entry) if !seen.insert(&entry.path) => continue,
             Ok(entry) => match entry.activity {
                 WorktreeActivity::Finished => removable.push(entry.path.clone()),
                 WorktreeActivity::Active => {
@@ -106,7 +117,10 @@ pub(crate) async fn clean(
     Json(body): Json<CleanWorktrees>,
 ) -> V1Result<WorktreesCleaned> {
     let info = developer::worktree_entries(&state).await?;
-    let (candidates, mut skipped) = select(&info.entries, &body.paths);
+    let (candidates, mut skipped) =
+        tokio::task::spawn_blocking(move || select(&info.entries, &body.paths))
+            .await
+            .map_err(|err| crate::ApiError::Internal(err.to_string()))?;
     let mut removable = Vec::new();
     for path in candidates {
         match state
@@ -201,6 +215,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn aliases_select_the_listed_directory_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("done");
+        std::fs::create_dir(&dir).unwrap();
+        let listed = dir.to_string_lossy().into_owned();
+        let alias = dir.join("../done").to_string_lossy().into_owned();
+        let entries = [entry(&listed, WorktreeActivity::Finished)];
+        let (paths, skipped) = select(&entries, &[alias, listed.clone()]);
+        assert!(skipped.is_empty());
+        assert_eq!(paths, [listed]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mixed_windows_separators_select_the_listed_path() {
+        let listed = r"C:\worktrees\ch\done";
+        let entries = [entry(listed, WorktreeActivity::Finished)];
+        let (paths, skipped) = select(&entries, &[r"C:\worktrees/ch/./done".into()]);
+        assert!(skipped.is_empty());
+        assert_eq!(paths, [listed]);
+    }
+
     #[tokio::test]
     async fn a_dry_run_removes_nothing() {
         // The worktree directory is shared by every test of the process, so
@@ -248,7 +285,12 @@ mod tests {
         .await
         .unwrap();
         assert!(planned.dry_run);
-        assert_eq!(planned.removed, [worktree.to_string_lossy().into_owned()]);
+        assert!(planned.skipped.is_empty(), "{:?}", planned.skipped);
+        assert_eq!(planned.removed.len(), 1);
+        assert_eq!(
+            std::fs::canonicalize(&planned.removed[0]).unwrap(),
+            std::fs::canonicalize(&worktree).unwrap()
+        );
         assert!(worktree.exists(), "a dry run removes nothing");
     }
 }

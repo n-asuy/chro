@@ -82,6 +82,42 @@ pub struct TypedRouteBinding {
 
 pub const TYPED_ROUTE_BINDINGS: &[TypedRouteBinding] = &[
     TypedRouteBinding {
+        method: HttpMethod::Get,
+        path: "/rpc/cloud/vm",
+        request_type: "()",
+        response_type: "CloudVmView",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Post,
+        path: "/rpc/cloud/vm/wake",
+        request_type: "()",
+        response_type: "CloudVmView",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Post,
+        path: "/rpc/cloud/vm/sleep",
+        request_type: "CloudVmRevisionRequest",
+        response_type: "CloudVmView",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Post,
+        path: "/rpc/cloud/vm/resize",
+        request_type: "CloudVmResizeRequest",
+        response_type: "CloudVmView",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Post,
+        path: "/rpc/cloud/vm/reset",
+        request_type: "CloudVmRevisionRequest",
+        response_type: "CloudVmView",
+    },
+    TypedRouteBinding {
+        method: HttpMethod::Post,
+        path: "/rpc/cloud/vm/agent-sign-in/:agent/:action",
+        request_type: "CloudSignInAction",
+        response_type: "Value",
+    },
+    TypedRouteBinding {
         method: HttpMethod::Post,
         path: "/rpc/projects/:project_id/git/commit-message",
         request_type: "GenerateCommitMessageRequest",
@@ -1086,7 +1122,7 @@ mod tests {
             .map(|route| (route.method, &route.path))
             .collect();
         assert_eq!(unique.len(), catalog.routes.len());
-        assert_eq!(catalog.routes.len(), 235);
+        assert_eq!(catalog.routes.len(), 241);
         assert!(catalog
             .route(HttpMethod::Get, "/health")
             .is_some_and(|route| route.response_body_type.as_deref() == Some("HealthResponse")));

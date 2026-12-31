@@ -1,16 +1,16 @@
 //! Remote hosts in the shell: the new-session location picker rows, the
 //! session header's host chip, the composer's connection notice, the host
-//! name on sidebar rows and Refs, and Settings › 接続 with its edit dialog.
-//! Everything here is behind the opt-in `remote_hosts` beta.
+//! name on sidebar rows and Refs, and Settings › Cloud・接続先 with its edit dialog.
+//! Host actions require the opt-in `remote_hosts` beta.
 
 use super::native_button;
 use super::settings::settings_card;
 use super::*;
 use crate::remote_hosts::{
     agent_label, choose_location, display_address, filter_options, fixed_agent, host_agent,
-    host_summary, location_label, location_options, location_text, protocol_label,
-    reconnect_failure, reconnect_failure_text, status_text, FormSubmission, HostForm,
-    LocationLabel, LocationNote, LocationOption, RemoteHostRegistry, RemoteTurnNotice, StatusTone,
+    host_summary, location_label, location_options, probe_details, protocol_label,
+    reconnect_failure, reconnect_failure_text, FormSubmission, HostForm, LocationChoice,
+    LocationLabel, LocationOption, RemoteHostRegistry, RemoteTurnNotice, StatusTone,
     TurnNoticeView, TurnPhase, BETA_KEY,
 };
 use crate::services::{RemoteHostAnswer, RemoteHostOperation, RemoteHostRequest};
@@ -34,6 +34,9 @@ const RETRY_PROMPT: &str = "The previous turn lost its connection to the remote 
 pub(super) struct RemoteHostsUi {
     pub(super) registry: RemoteHostRegistry,
     listed: bool,
+    expanded: Option<RemoteHostId>,
+    candidates: SshCandidates,
+    candidates_revision: u64,
     pub(super) notices: HashMap<TaskId, RemoteTurnNotice>,
     /// Where sessions that may run on a host run, for rows that are not open.
     task_locations: HashMap<TaskId, ExecutionLocation>,
@@ -52,6 +55,9 @@ impl Default for RemoteHostsUi {
         Self {
             registry: RemoteHostRegistry::default(),
             listed: false,
+            expanded: None,
+            candidates: SshCandidates::Loading,
+            candidates_revision: 0,
             notices: HashMap::new(),
             task_locations: HashMap::new(),
             looked_up: HashSet::new(),
@@ -79,7 +85,6 @@ pub(super) struct HostDialog {
     saving: bool,
     error: Option<String>,
     revision: u64,
-    candidates: SshCandidates,
     name: Entity<TextInput>,
     address: Entity<TextInput>,
     remote_dir: Entity<TextInput>,
@@ -119,7 +124,7 @@ impl ChroShell {
     /// looked up for its row.
     pub(super) fn session_location(&self, task: TaskId) -> Option<ExecutionLocation> {
         self.cloud
-            .machines
+            .session_locations
             .get(&task)
             .and_then(|machine| machine.location)
             .or_else(|| self.remote_hosts.task_locations.get(&task).copied())
@@ -380,10 +385,10 @@ impl ChroShell {
                 self.refresh_list_later(cx);
             }
             RemoteHostOperation::SshCandidates => {
-                let Some(dialog) = self.remote_hosts.dialog.as_mut() else {
+                if revision != self.remote_hosts.candidates_revision {
                     return;
-                };
-                dialog.candidates = match result {
+                }
+                self.remote_hosts.candidates = match result {
                     Ok(RemoteHostAnswer::SshCandidates(candidates)) => SshCandidates::Ready(
                         candidates
                             .into_iter()
@@ -412,6 +417,9 @@ impl ChroShell {
                 match result {
                     Ok(RemoteHostAnswer::Saved(host)) => {
                         self.remote_hosts.registry.apply_saved(host);
+                        if !enabled_toggle {
+                            self.reload_ssh_candidates();
+                        }
                         if dialog_request {
                             self.remote_hosts.dialog = None;
                         }
@@ -432,7 +440,10 @@ impl ChroShell {
             }
             RemoteHostOperation::Remove(id) => {
                 match result {
-                    Ok(_) => self.remote_hosts.registry.apply_removed(id),
+                    Ok(_) => {
+                        self.remote_hosts.registry.apply_removed(id);
+                        self.reload_ssh_candidates();
+                    }
                     Err(error) => self.remote_hosts.registry.error = Some(error),
                 }
                 cx.notify();
@@ -519,14 +530,12 @@ impl ChroShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(choice) = choose_location(option) else {
-            return;
-        };
-        self.cloud.locations.insert(tab, choice.location);
-        if let Some(host) = choice.recheck {
-            if self.remote_hosts.registry.begin_check(host) {
-                self.remote_host_request(0, RemoteHostOperation::Check(host));
+        match choose_location(option) {
+            Some(LocationChoice::Check(host)) => return self.recheck_remote_host(host, cx),
+            Some(LocationChoice::Select(location)) => {
+                self.cloud.locations.insert(tab, location);
             }
+            None => return,
         }
         self.execution_menu = None;
         if let Some(composer) = self.composers.get(&tab) {
@@ -560,8 +569,7 @@ impl ChroShell {
         }
         let location = self.cloud_submission_location(tab, cx).unwrap_or_default();
         let registry = &self.remote_hosts.registry;
-        let label_icon = location_label(location, registry).icon();
-        let label = location_text(location, registry, self.locale());
+        let label = location_label(location, registry);
         let open = self
             .execution_menu
             .is_some_and(|menu| menu.tab_id == tab && menu.view == ExecutionMenuView::Location);
@@ -590,8 +598,8 @@ impl ChroShell {
                         }
                     }),
                 )
-                .child(icon(label_icon, 16.0, p::muted()))
-                .child(div().min_w_0().truncate().child(label))
+                .child(icon(label.icon(), 16.0, p::muted()))
+                .child(div().min_w_0().truncate().child(label.text(self.locale())))
                 .into_any_element(),
         )
     }
@@ -608,93 +616,147 @@ impl ChroShell {
             .into_iter()
             .enumerate()
             .map(|(index, option)| {
-                let selected = index == active_index;
-                let chosen = option.location == current;
-                let disabled = option.disabled;
-                let muted = matches!(option.note, Some(LocationNote::Unavailable(_)));
-                let checking = option
-                    .location
-                    .remote_host()
-                    .is_some_and(|id| self.remote_hosts.registry.checking(id));
-                let note = option.note.map(|note| match note {
-                    LocationNote::Unavailable(status) => status_text(self.locale(), status)
-                        .unwrap_or_default()
-                        .to_string(),
-                    LocationNote::ComputerOnly(agent) => {
-                        format!("{agent}: {}", self.text(T::CloudAgentComputerOnly))
-                    }
-                    LocationNote::Agent(agent) => agent_label(agent).to_string(),
-                });
-                let label = option.text(self.locale());
-                let row_icon = option.label.icon();
-                let click_option = option.clone();
-                div()
-                    .id(SharedString::from(format!(
-                        "execution-location-{tab}-{index}"
-                    )))
-                    .h(px(31.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .px(px(8.0))
-                    .rounded(px(5.0))
-                    .text_size(px(13.0))
-                    .text_color(if muted { p::muted() } else { p::text() })
-                    .when(selected && !disabled, |row| row.bg(p::hover()))
-                    .when(disabled, |row| row.opacity(0.5))
-                    .when(!disabled, |row| {
-                        row.cursor_pointer()
-                            .hover(|style| style.bg(p::hover()))
-                            .on_hover(cx.surface_listener(move |shell, hovering: &bool, _, cx| {
-                                if *hovering {
-                                    if let Some(menu) = shell.execution_menu.as_mut() {
-                                        if menu.tab_id == tab
-                                            && menu.view == ExecutionMenuView::Location
-                                        {
-                                            menu.active_index = index;
-                                            cx.notify();
-                                        }
+                let action = choose_location(&option);
+                let mut row = self.location_row(
+                    format!("execution-location-{tab}-{index}"),
+                    &option,
+                    current,
+                    cx,
+                );
+                if let Some(LocationChoice::Check(id)) = action {
+                    row = row.child(self.location_connect_button(id, index == active_index, cx));
+                } else if let Some(LocationChoice::Select(location)) = action {
+                    row = row
+                        .when(index == active_index, |row| row.bg(p::hover()))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p::hover()))
+                        .on_hover(cx.surface_listener(move |shell, hovering: &bool, _, cx| {
+                            if *hovering {
+                                if let Some(menu) = shell.execution_menu.as_mut() {
+                                    if menu.tab_id == tab
+                                        && menu.view == ExecutionMenuView::Location
+                                    {
+                                        menu.active_index = index;
+                                        cx.notify();
                                     }
                                 }
-                            }))
-                            .on_click(cx.surface_listener(
-                                move |shell, event: &ClickEvent, window, cx| {
-                                    if event.standard_click() {
-                                        cx.stop_propagation();
-                                        shell.choose_new_session_location(
-                                            tab,
-                                            &click_option,
-                                            window,
-                                            cx,
-                                        );
+                            }
+                        }))
+                        .on_click(cx.surface_listener(
+                            move |shell, event: &ClickEvent, window, cx| {
+                                if event.standard_click() {
+                                    cx.stop_propagation();
+                                    // A refresh may have changed the host since this row was drawn.
+                                    if let Some(current) = shell
+                                        .new_session_location_options(tab, cx)
+                                        .into_iter()
+                                        .find(|row| row.location == location && !row.disabled)
+                                    {
+                                        shell
+                                            .choose_new_session_location(tab, &current, window, cx);
                                     }
-                                },
-                            ))
-                    })
-                    .child(icon(row_icon, 16.0, p::muted()))
-                    .child(div().min_w_0().flex_1().truncate().child(label))
-                    .when(checking, |row| {
-                        row.child(crate::icons::spinner(12.0, p::muted()))
-                    })
-                    .when_some(note, |row, note| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(11.5))
-                                .text_color(p::quiet_text())
-                                .child(note),
-                        )
-                    })
-                    .when(chosen, |row| row.child(icon("check", 16.0, p::text())))
-                    .into_any_element()
+                                }
+                            },
+                        ));
+                }
+                row.into_any_element()
             })
             .collect()
     }
 
+    fn location_row(
+        &self,
+        id: String,
+        option: &LocationOption,
+        current: ExecutionLocation,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(SharedString::from(id))
+            .h(px(31.0))
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .text_size(px(13.0))
+            .text_color(if option.disabled {
+                p::muted()
+            } else {
+                p::text()
+            })
+            .when_some(option.tooltip(self.locale()), |row, tooltip| {
+                row.opacity(0.5)
+                    .tooltip_text(cx, tooltip, ui_core::MOTION.tooltip_delay)
+            })
+            .child(icon(
+                option.label.icon(),
+                16.0,
+                if option.disabled {
+                    p::quiet_text()
+                } else {
+                    p::muted()
+                },
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .child(option.label.text(self.locale())),
+            )
+            .when(current == option.location && !option.disabled, |row| {
+                row.child(icon("check", 16.0, p::text()))
+            })
+    }
+
+    fn location_connect_button(
+        &self,
+        id: RemoteHostId,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let checking = self.remote_hosts.registry.checking(id);
+        div()
+            .id(SharedString::from(format!("location-connect-{id}")))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .h(px(22.0))
+            .px(px(7.0))
+            .rounded(px(5.0))
+            .text_size(px(12.0))
+            .font_weight(gpui::FontWeight::MEDIUM)
+            .when(checking, |button| {
+                button.child(crate::icons::spinner(11.0, p::muted()))
+            })
+            .when(!checking, |button| {
+                button
+                    .cursor_pointer()
+                    .when(active, |button| button.bg(p::hover()))
+                    .hover(|style| style.bg(p::hover()).text_color(p::text()))
+                    .on_click(
+                        cx.surface_listener(move |shell, event: &ClickEvent, _, cx| {
+                            if event.standard_click() {
+                                cx.stop_propagation();
+                                shell.recheck_remote_host(id, cx);
+                            }
+                        }),
+                    )
+            })
+            .child(self.text(if checking {
+                T::RemoteHostConnecting
+            } else {
+                T::RemoteHostConnect
+            }))
+            .into_any_element()
+    }
+
     // -- session header, refs and notice --------------------------------------
 
-    /// The quiet header badge of a session on a host ("SSH · spark"), in the
-    /// place of its branch; its tooltip names the address.
+    /// Host sessions have a fixed badge. Local and Cloud sessions share the
+    /// same location rows as the composer, with moves only between turns.
     pub(super) fn remote_host_header_chip(
         &self,
         tab: TabId,
@@ -702,9 +764,11 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let task = task?;
-        self.session_host_name(task)?;
         let location = self.session_location(task)?;
-        let name = location_text(location, &self.remote_hosts.registry, self.locale());
+        if location.remote_host().is_none() {
+            return self.open_session_location_picker(tab, task, location, cx);
+        }
+        let name = self.session_host_name(task)?;
         let address = location
             .remote_host()
             .and_then(|id| self.remote_hosts.registry.host(id))
@@ -730,6 +794,171 @@ impl ChroShell {
                 .child(div().min_w_0().truncate().child(name))
                 .into_any_element(),
         )
+    }
+
+    fn open_session_location_picker(
+        &self,
+        tab: TabId,
+        task: TaskId,
+        current: ExecutionLocation,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.feature_flag_enabled("cloud_sessions", true) {
+            return None;
+        }
+        let session = self.cloud.session_locations.get(&task)?;
+        let running = self.session_turn_running(tab, task, cx);
+        let open = self.cloud.location_menu == Some(task) && !running;
+        let label = location_label(current, &self.remote_hosts.registry);
+        let trigger = div()
+            .id(SharedString::from(format!("cloud-location-{task}")))
+            .focusable()
+            .tab_stop(true)
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .h(px(26.0))
+            .px(px(8.0))
+            .rounded(px(5.0))
+            .text_size(px(12.0))
+            .child(icon(label.icon(), 14.0, p::muted()))
+            .child(label.text(self.locale()))
+            .child(icon("chevron-down", 12., p::muted()))
+            .when(open, |b| b.bg(p::hover()))
+            .when(running, |b| b.opacity(0.5))
+            .when(!running, |b| {
+                b.cursor_pointer()
+                    .hover(|s| s.bg(p::hover()))
+                    .on_click(cx.surface_listener(move |shell, _, _, cx| {
+                        shell.cloud.location_menu = (!open).then_some(task);
+                        shell.cloud.menu = None;
+                        cx.notify();
+                    }))
+            });
+        let control = div().flex_none().flex().items_center().gap(px(8.));
+        let chip = div().relative().child(trigger);
+        if !open {
+            return Some(
+                control
+                    .child(chip)
+                    .child(self.cloud_machine_control(tab, task, cx))
+                    .into_any_element(),
+            );
+        }
+        // The move RPC accepts only Computer and Cloud. Hosts are chosen at creation.
+        let options = location_options(true, self.local_only_agent(tab, cx), &[]);
+        let rows = options
+            .iter()
+            .map(|option| {
+                let value = option.location;
+                self.location_row(
+                    format!("cloud-location-option-{value:?}"),
+                    option,
+                    current,
+                    cx,
+                )
+                .when(session.moving == Some(value), |row| {
+                    row.child(crate::icons::spinner(14.0, p::muted()))
+                })
+                .when(!option.disabled && session.moving.is_none(), |row| {
+                    row.focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .hover(|style| style.bg(p::hover()))
+                        .on_click(cx.surface_listener(move |shell, _, _, cx| {
+                            shell.request_session_move(tab, task, value, cx)
+                        }))
+                })
+            })
+            .collect::<Vec<_>>();
+        let menu = div()
+            .id("cloud-location-menu")
+            .occlude()
+            .absolute()
+            .top(px(32.0))
+            .right_0()
+            .w(px(288.0))
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .rounded(px(9.0))
+            .bg(p::card_bg())
+            .border_1()
+            .border_color(p::card_border())
+            .shadow_lg()
+            .on_mouse_down_out(cx.surface_listener(|shell, _, _, cx| {
+                shell.cloud.location_menu = None;
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .on_key_down(
+                cx.surface_listener(|shell, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        shell.cloud.location_menu = None;
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(p::muted())
+                    .child(self.text(T::CloudWorkIn)),
+            )
+            .children(rows)
+            .child(
+                div()
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .text_size(px(12.0))
+                    .text_color(p::muted())
+                    .child(self.text(T::CloudMoveHint)),
+            )
+            .when_some(session.move_error, |menu, error| {
+                menu.child(
+                    div()
+                        .px(px(8.0))
+                        .text_size(px(12.0))
+                        .text_color(p::deleted())
+                        .child(self.text(error)),
+                )
+            })
+            .child(div().h(px(1.0)).my(px(4.0)).bg(p::card_border()))
+            .children(self.location_menu_manage_row(cx));
+        Some(
+            control
+                .child(chip.child(gpui::deferred(menu).with_priority(50)))
+                .child(self.cloud_machine_control(tab, task, cx))
+                .into_any_element(),
+        )
+    }
+
+    fn request_session_move(
+        &mut self,
+        tab: TabId,
+        task: TaskId,
+        location: ExecutionLocation,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::cloud_sessions::MoveStart;
+        let running = self.session_turn_running(tab, task, cx);
+        let local_only = self.local_only_agent(tab, cx).is_some();
+        let Some(session) = self.cloud.session_locations.get_mut(&task) else {
+            return;
+        };
+        match session.begin_move(location, running, local_only) {
+            MoveStart::AlreadyThere => self.cloud.location_menu = None,
+            MoveStart::Refused => return,
+            MoveStart::Request(revision) => self.cloud_request(
+                revision,
+                crate::services::CloudOperation::Move { task, location },
+            ),
+        }
+        cx.notify();
     }
 
     /// The composer notice of a session's turn on a host: the stream dropped
@@ -807,16 +1036,25 @@ impl ChroShell {
         cx.notify();
     }
 
-    // -- Settings › 接続 --------------------------------------------------------
+    // -- Settings › Cloud・接続先 --------------------------------------------------------
 
     pub(super) fn ensure_remote_hosts_loaded(&mut self) {
         if self.remote_hosts_enabled() {
             self.remote_hosts.listed = true;
             self.reload_remote_hosts();
+            self.reload_ssh_candidates();
         }
     }
 
-    pub(super) fn connections_settings_content(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn reload_ssh_candidates(&mut self) {
+        self.remote_hosts.candidates_revision += 1;
+        self.remote_host_request(
+            self.remote_hosts.candidates_revision,
+            RemoteHostOperation::SshCandidates,
+        );
+    }
+
+    pub(super) fn remote_hosts_settings_content(&self, cx: &mut Context<Self>) -> AnyElement {
         let registry = &self.remote_hosts.registry;
         let body = if !registry.loaded() {
             match &registry.error {
@@ -884,7 +1122,7 @@ impl ChroShell {
                             )
                             .child(native_button(
                                 "remote-host-add",
-                                self.text(T::RemoteHostAdd),
+                                self.text(T::RemoteHostAddDialog),
                                 false,
                                 false,
                                 ui_core::ButtonVariant::Primary,
@@ -895,6 +1133,7 @@ impl ChroShell {
                     )
                     .child(settings_card().overflow_hidden().child(body)),
             )
+            .children(self.ssh_candidate_list(cx))
             .when_some(stale_error, |section, error| {
                 section.child(
                     div()
@@ -905,6 +1144,71 @@ impl ChroShell {
                 )
             })
             .into_any_element()
+    }
+
+    fn ssh_candidate_list(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let body = match &self.remote_hosts.candidates {
+            SshCandidates::Loading => {
+                self.connections_message(self.text(T::LoadingMessage).into(), false)
+            }
+            SshCandidates::Failed(error) => self.connections_message(error.clone(), true),
+            SshCandidates::Ready(aliases) if aliases.is_empty() => return None,
+            SshCandidates::Ready(aliases) => div()
+                .flex()
+                .flex_col()
+                .children(aliases.iter().enumerate().map(|(index, alias)| {
+                    let candidate = alias.clone();
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .px(px(crate::settings_view::SETTINGS_ROW_PADDING_X))
+                        .py(px(10.0))
+                        .when(index > 0, |row| {
+                            row.border_t_1().border_color(p::card_border_alpha(0.3))
+                        })
+                        .child(icon("terminal", 16.0, p::muted()))
+                        .child(div().min_w_0().flex_1().truncate().child(alias.clone()))
+                        .child(
+                            div()
+                                .id(("remote-host-add-candidate", index))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .border_1()
+                                .border_color(p::card_border())
+                                .text_size(px(12.0))
+                                .cursor_pointer()
+                                .hover(|style| style.bg(p::hover()))
+                                .on_click(cx.surface_listener(move |shell, _, window, cx| {
+                                    shell.open_remote_host_dialog(None, window, cx);
+                                    shell.use_remote_host_candidate(&candidate, cx);
+                                    shell.submit_remote_host_dialog(cx);
+                                }))
+                                .child(icon("plus", 13.0, p::muted()))
+                                .child(self.text(T::RemoteHostAdd)),
+                        )
+                }))
+                .into_any_element(),
+        };
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .px(px(2.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(self.text(T::RemoteHostCandidates)),
+                )
+                .child(settings_card().child(body))
+                .into_any_element(),
+        )
     }
 
     fn connections_message(&self, text: String, error: bool) -> AnyElement {
@@ -935,7 +1239,8 @@ impl ChroShell {
         let menu_open = self.remote_hosts.row_menu == Some(id);
         let saving = self.remote_hosts.saving_enabled.contains(&id);
         let checking = self.remote_hosts.registry.checking(id);
-        div()
+        let expanded = self.remote_hosts.expanded == Some(id);
+        let row = div()
             .id(("remote-host-row", index))
             .px(px(crate::settings_view::SETTINGS_ROW_PADDING_X))
             .py(px(11.0))
@@ -945,14 +1250,7 @@ impl ChroShell {
             .when(index > 0, |row| {
                 row.border_t_1().border_color(p::card_border_alpha(0.3))
             })
-            .child(icon(
-                match host.protocol {
-                    RemoteHostProtocol::Ssh => "terminal",
-                    RemoteHostProtocol::HermesApi => "server",
-                },
-                16.0,
-                p::icon_fg(),
-            ))
+            .child(icon("server", 16.0, p::icon_fg()))
             .child(
                 div()
                     .min_w_0()
@@ -1004,6 +1302,63 @@ impl ChroShell {
             )
             .child(
                 div()
+                    .id(("remote-host-check", index))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(p::card_border())
+                    .text_size(px(12.0))
+                    .when(!checking, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(|style| style.bg(p::hover()))
+                            .on_click(cx.surface_listener(move |shell, _, _, cx| {
+                                shell.recheck_remote_host(id, cx)
+                            }))
+                            .child(icon("refresh-cw", 13.0, p::muted()))
+                    })
+                    .child(self.text(if checking {
+                        T::RemoteHostChecking
+                    } else {
+                        T::RemoteHostCheck
+                    })),
+            )
+            .child(
+                div()
+                    .id(("remote-host-details", index))
+                    .size(px(28.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .hover(|style| style.bg(p::hover()))
+                    .tooltip_text(
+                        cx,
+                        self.text(T::RemoteHostDetails),
+                        ui_core::MOTION.tooltip_dense_delay,
+                    )
+                    .on_click(cx.surface_listener(move |shell, _, _, cx| {
+                        shell.remote_hosts.expanded = (!expanded).then_some(id);
+                        cx.notify();
+                    }))
+                    .child(icon(
+                        if expanded {
+                            "chevron-up"
+                        } else {
+                            "chevron-down"
+                        },
+                        14.0,
+                        p::muted(),
+                    )),
+            )
+            .child(
+                div()
                     .relative()
                     .flex_none()
                     .child(
@@ -1048,7 +1403,40 @@ impl ChroShell {
                 cx.surface_listener(move |shell, _event, _window, cx| {
                     shell.set_remote_host_enabled(id, !enabled, cx)
                 }),
-            ))
+            ));
+        div()
+            .flex()
+            .flex_col()
+            .child(row)
+            .when(expanded, |section| {
+                section.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .pl(px(44.0))
+                        .pr(px(16.0))
+                        .pb(px(12.0))
+                        .text_size(px(12.0))
+                        .text_color(p::muted())
+                        .children(
+                            probe_details(self.locale(), details)
+                                .into_iter()
+                                .map(|line| {
+                                    let (glyph, color) = match tone {
+                                        StatusTone::Connected => ("circle-check", p::added()),
+                                        _ => ("circle-alert", p::deleted()),
+                                    };
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(icon(glyph, 14.0, color))
+                                        .child(div().min_w_0().flex_1().child(line))
+                                }),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -1057,7 +1445,6 @@ impl ChroShell {
         details: &RemoteHostDetails,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let id = details.host.id;
         let edit_host = details.clone();
         let remove_host = details.host.clone();
         let item = |element_id: &'static str, label: &'static str| {
@@ -1073,7 +1460,6 @@ impl ChroShell {
                 .hover(|style| style.bg(p::hover()))
                 .child(label)
         };
-        let ja = self.locale() == Locale::Ja;
         div()
             .id("remote-host-row-menu")
             .occlude()
@@ -1093,22 +1479,6 @@ impl ChroShell {
                 shell.remote_hosts.row_menu = None;
                 cx.notify();
             }))
-            .child(
-                item(
-                    "remote-host-recheck",
-                    if ja {
-                        "接続を再確認"
-                    } else {
-                        "Check again"
-                    },
-                )
-                .on_click(cx.surface_listener(
-                    move |shell, _event, _window, cx| {
-                        shell.remote_hosts.row_menu = None;
-                        shell.recheck_remote_host(id, cx);
-                    },
-                )),
-            )
             .child(
                 item("remote-host-edit", self.text(T::RemoteHostEdit)).on_click(
                     cx.surface_listener(move |shell, _event, window, cx| {
@@ -1289,12 +1659,9 @@ impl ChroShell {
         }
         // A new host starts from the aliases of ~/.ssh/config; the server
         // reads them without connecting to any host.
-        let candidates = if editing.is_none() {
-            self.remote_host_request(0, RemoteHostOperation::SshCandidates);
-            SshCandidates::Loading
-        } else {
-            SshCandidates::Ready(Vec::new())
-        };
+        if editing.is_none() {
+            self.reload_ssh_candidates();
+        }
         window.focus(&name.read(cx).focus_handle(), cx);
         self.remote_hosts.row_menu = None;
         self.remote_hosts.dialog = Some(HostDialog {
@@ -1303,7 +1670,6 @@ impl ChroShell {
             saving: false,
             error: None,
             revision: 0,
-            candidates,
             name,
             address,
             remote_dir,
@@ -1513,7 +1879,11 @@ impl ChroShell {
             ));
         }
         if ssh && !editing {
-            body = body.child(self.remote_host_candidates(&dialog.candidates, &dialog.form, cx));
+            body = body.child(self.remote_host_candidates(
+                &self.remote_hosts.candidates,
+                &dialog.form,
+                cx,
+            ));
         }
         body = body.child(
             div()
@@ -1800,24 +2170,19 @@ impl ChroShell {
                 div()
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(p::muted())
-                    .child(if ja {
-                        "~/.ssh/config の候補"
-                    } else {
-                        "From ~/.ssh/config"
-                    }),
+                    .child(self.text(T::RemoteHostCandidates)),
             )
             .child(content)
             .into_any_element()
     }
 
-    /// The execution picker's last row: Settings › 接続, where hosts are added.
+    /// The execution picker's last row: Settings › Cloud・接続先, where hosts are added.
     pub(super) fn location_menu_manage_row(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.remote_hosts_enabled() {
-            return None;
-        }
         Some(
             div()
                 .id("execution-location-manage-hosts")
+                .focusable()
+                .tab_stop(true)
                 .h(px(31.0))
                 .flex()
                 .items_center()
@@ -1837,18 +2202,16 @@ impl ChroShell {
                     }),
                 )
                 .child(icon("settings", 16.0, p::muted()))
-                .child(if self.locale() == Locale::Ja {
-                    "ホストを管理…"
-                } else {
-                    "Manage hosts…"
-                })
+                .child(self.text(T::CloudManageLocations))
                 .into_any_element(),
         )
     }
 
     pub(super) fn open_remote_host_settings(&mut self, cx: &mut Context<Self>) {
         self.execution_menu = None;
-        self.settings_state.settings_section = crate::settings_view::SettingsSection::Connections;
+        self.cloud.location_menu = None;
+        self.settings_state.settings_section =
+            crate::settings_view::SettingsSection::CloudLocations;
         self.open_settings(cx);
     }
 }
@@ -1941,6 +2304,81 @@ mod tests {
     }
 
     #[gpui::test]
+    fn checking_keeps_the_picker_open_until_the_connected_host_is_selected(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, mut cx) = open_window(Rc::new(ManualClock::new()), Default::default(), cx);
+        let id = RemoteHostId::from_uuid(uuid::Uuid::from_u128(12));
+        let tab = TabId(uuid::Uuid::from_u128(34));
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.remote_hosts.registry.apply_saved(RemoteHostDetails {
+                    host: RemoteHost {
+                        id,
+                        name: "build-box".into(),
+                        base_url: "build-box".into(),
+                        protocol: RemoteHostProtocol::Ssh,
+                        enabled: true,
+                        status: RemoteHostStatus::Offline,
+                    },
+                    ssh: Some(SshOptions::default()),
+                    environment: None,
+                });
+                let menu = ExecutionMenuState { tab_id: tab, view: ExecutionMenuView::Location, active_index: 2 };
+                shell.execution_menu = Some(menu);
+                shell.cloud.locations.insert(tab, ExecutionLocation::Cloud);
+                let options = location_options(true, None, shell.remote_hosts.registry.hosts());
+                for _ in 0..2 {
+                    shell.choose_new_session_location(tab, &options[2], window, cx);
+                }
+                assert!(shell.remote_hosts.registry.checking(id));
+                assert_eq!(shell.execution_menu, Some(menu));
+                assert_eq!(shell.cloud.locations[&tab], ExecutionLocation::Cloud);
+                let requests = shell.api.take_remote_host_requests();
+                assert!(matches!(requests.as_slice(), [RemoteHostRequest { operation: RemoteHostOperation::Check(host), .. }] if *host == id));
+                shell.apply_remote_host_answer(requests.into_iter().next().unwrap(),
+                    Ok(RemoteHostAnswer::Probe(server_contract::RemoteHostProbe {
+                        status: RemoteHostStatus::Connected,
+                        environment: None,
+                    })), cx);
+                assert!(!shell.remote_hosts.registry.checking(id));
+                assert_eq!(shell.execution_menu, Some(menu));
+                assert_eq!(shell.cloud.locations[&tab], ExecutionLocation::Cloud);
+                let options = location_options(true, None, shell.remote_hosts.registry.hosts());
+                shell.choose_new_session_location(tab, &options[2], window, cx);
+                assert!(shell.execution_menu.is_none());
+                assert_eq!(shell.cloud.locations[&tab], ExecutionLocation::RemoteHost(id));
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn manage_locations_closes_both_pickers_and_opens_cloud_locations(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, mut cx) = open_window(Rc::new(ManualClock::new()), Default::default(), cx);
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.execution_menu = Some(ExecutionMenuState {
+                    tab_id: TabId(uuid::Uuid::from_u128(1)),
+                    view: ExecutionMenuView::Location,
+                    active_index: 0,
+                });
+                shell.cloud.location_menu = Some(TaskId::from_uuid(uuid::Uuid::from_u128(2)));
+                assert!(shell.location_menu_manage_row(cx).is_some());
+                shell.open_remote_host_settings(cx);
+                assert!(shell.execution_menu.is_none());
+                assert!(shell.cloud.location_menu.is_none());
+                assert!(shell.settings_state.settings_modal_open);
+                assert_eq!(
+                    shell.settings_state.settings_section,
+                    crate::settings_view::SettingsSection::CloudLocations
+                );
+            })
+        });
+    }
+
+    #[gpui::test]
     fn the_add_dialog_fills_an_ssh_config_candidate_and_adds_an_ssh_host(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -1960,7 +2398,7 @@ mod tests {
             shell.update(cx, |shell, cx| {
                 shell.apply_remote_host_answer(
                     RemoteHostRequest {
-                        revision: 0,
+                        revision: shell.remote_hosts.candidates_revision,
                         operation: RemoteHostOperation::SshCandidates,
                     },
                     Ok(RemoteHostAnswer::SshCandidates(vec![
@@ -1982,7 +2420,7 @@ mod tests {
         let (name, address) = cx.update(|_, cx| {
             let dialog = shell.read(cx).remote_hosts.dialog.as_ref().unwrap();
             assert!(
-                matches!(&dialog.candidates, SshCandidates::Ready(aliases) if aliases.len() == 2)
+                matches!(&shell.read(cx).remote_hosts.candidates, SshCandidates::Ready(aliases) if aliases.len() == 2)
             );
             (
                 dialog.name.read(cx).content().to_string(),

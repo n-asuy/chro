@@ -1,14 +1,14 @@
 //! The notices around the conversation.
 use super::colors::alpha;
 use super::SessionScreen;
-use crate::services::conversation::cloud_result::{self, CloudResultChoice, CloudResultState};
+use crate::services::conversation::cloud_result::text;
 use crate::services::conversation::ConflictBanner;
 use crate::shell::Sheets;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::{icon, sheet_header, BigButton};
 use gpui::{
-    div, prelude::*, px, rgb, AnyElement, App, Context, Entity, Hsla, IntoElement, SharedString,
-    WeakEntity, Window,
+    div, prelude::*, px, rgb, AnyElement, App, Context, Entity, Hsla, IntoElement, WeakEntity,
+    Window,
 };
 
 /// The warning tint (`Palette.amber`) and the banner's text (`Palette.amber700`).
@@ -165,150 +165,29 @@ impl Render for AbortConfirmation {
     }
 }
 
-/// cloud-result-notice.tsx: a cloud turn's result that was not applied because
-/// the session's files changed while the turn ran. After a merge with
-/// conflicts, the files to resolve.
-pub fn cloud_result(screen: &SessionScreen, cx: &mut Context<SessionScreen>) -> Option<AnyElement> {
-    let result = screen.cloud_result.as_ref()?;
-    let view = result.view();
-    let p = cx.palette().clone();
-    let (base, _) = amber(cx);
-    let chrome = |content: gpui::Div| {
-        content
-            .p(px(12.))
-            .w_full()
-            .rounded(px(6.))
-            .bg(alpha(base, 0.1))
-            .border_1()
-            .border_color(alpha(base, 0.4))
-            .text_style(TextStyle::new(14.).line_height(1.5))
-    };
-    match view.state {
-        CloudResultState::None => None,
-        CloudResultState::Waiting { .. } => {
-            let busy = view.busy;
-            let choices = CloudResultChoice::ALL.into_iter().map(|choice| {
-                let result = result.clone();
-                div()
-                    .id(SharedString::from(format!(
-                        "cloud-result-{}",
-                        choice.label()
-                    )))
-                    .min_h(px(44.))
-                    .px(px(10.))
-                    .py(px(7.))
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(8.))
-                    .rounded(px(6.))
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .when(busy.is_some() && busy != Some(choice), |b| b.opacity(0.5))
-                    .when(busy == Some(choice), |b| {
-                        b.child(
-                            div()
-                                .pt(px(2.))
-                                .child(fluid_ui::spinner::spinner(p.t300, 14.)),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(1.))
-                            .child(div().text_color(p.fg).child(choice.label()))
-                            .child(
-                                div()
-                                    .text_style(TextStyle::new(12.5))
-                                    .text_color(p.t300)
-                                    .child(choice.hint()),
-                            ),
-                    )
-                    .when(busy.is_none(), |b| {
-                        b.on_click(move |_, _, cx| {
-                            let choose = result.choose(choice);
-                            cx.spawn(async move |_| choose.await).detach();
-                        })
-                    })
-            });
-            Some(
-                chrome(div().flex().flex_col().gap(px(12.)))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(8.))
-                            .child(div().pt(px(2.)).child(icon("cloud-download", 16., p.fg)))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
-                                    .child(
-                                        div()
-                                            .font_weight(gpui::FontWeight(500.))
-                                            .text_color(p.fg)
-                                            .child(cloud_result::text::TITLE),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(p.t300)
-                                            .child(cloud_result::text::DESCRIPTION),
-                                    ),
-                            ),
-                    )
-                    .child(div().flex().flex_col().gap(px(6.)).children(choices))
-                    .when_some(view.error, |card, error| {
-                        card.child(div().text_color(p.destructive).child(error))
-                    })
-                    .into_any_element(),
-            )
-        }
-        CloudResultState::Conflicts(files) => {
-            let result = result.clone();
-            Some(
-                chrome(div().flex().flex_col().gap(px(4.)))
-                    .child(
-                        div()
-                            .font_weight(gpui::FontWeight(500.))
-                            .text_color(p.fg)
-                            .child(cloud_result::text::conflicts(files.len())),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .text_style(TextStyle::new(12.5).mono())
-                            .text_color(p.t200)
-                            .children(files.into_iter().map(|file| {
-                                div()
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(format!("• {file}"))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("cloud-result-dismiss")
-                            .min_h(px(44.))
-                            .flex()
-                            .items_center()
-                            .text_style(TextStyle::new(13.5).weight(500.))
-                            .text_color(p.fg)
-                            .child(cloud_result::text::DISMISS)
-                            .on_click(move |_, _, _| result.dismiss_conflicts()),
-                    )
-                    .into_any_element(),
-            )
-        }
-    }
+/// The result can only be reviewed on the Mac.
+pub fn cloud_result(cx: &App) -> AnyElement {
+    let p = cx.palette();
+    div()
+        .debug_selector(|| "cloud-result-on-hold".into())
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .px(px(14.))
+        .py(px(12.))
+        .rounded(px(14.))
+        .bg(p.muted)
+        .text_style(TextStyle::new(14.).line_height(1.43))
+        .text_color(p.fg)
+        .child(div().pt(px(1.)).child(icon("cloud-download", 18., p.amber)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().font_weight(gpui::FontWeight(600.)).child(text::TITLE))
+                .child(text::DESCRIPTION),
+        )
+        .into_any_element()
 }

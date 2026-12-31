@@ -35,6 +35,16 @@ pub struct CommandParts {
 }
 
 impl CommandParts {
+    /// The guest image supplies its own PATH and CLI binaries. Host discovery
+    /// can invoke a login shell and resolve a path outside the image.
+    #[cfg(unix)]
+    pub(crate) fn into_guest_invocation(self) -> Invocation {
+        Invocation {
+            program: self.program.into(),
+            args: self.args,
+        }
+    }
+
     pub fn new(program: String, args: Vec<String>) -> Self {
         Self {
             program,

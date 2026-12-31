@@ -405,6 +405,20 @@ impl ChroShell {
         .detach();
     }
 
+    pub(in crate::shell) fn escape_automation_dialog(&mut self, cx: &mut Context<Self>) {
+        if self
+            .automations
+            .dialog
+            .as_mut()
+            .and_then(|dialog| dialog.menu.take())
+            .is_some()
+        {
+            cx.notify();
+        } else {
+            self.close_automation_dialog(cx);
+        }
+    }
+
     fn close_automation_dialog(&mut self, cx: &mut Context<Self>) {
         self.automations.dialog = None;
         cx.notify();
@@ -905,19 +919,7 @@ impl ChroShell {
                             } else if keystroke.key == "escape" {
                                 window.prevent_default();
                                 cx.stop_propagation();
-                                let menu_open = shell
-                                    .automations
-                                    .dialog
-                                    .as_ref()
-                                    .is_some_and(|dialog| dialog.menu.is_some());
-                                if menu_open {
-                                    if let Some(dialog) = shell.automations.dialog.as_mut() {
-                                        dialog.menu = None;
-                                    }
-                                    cx.notify();
-                                } else {
-                                    shell.close_automation_dialog(cx);
-                                }
+                                shell.escape_automation_dialog(cx);
                             }
                         }),
                     )

@@ -23,7 +23,6 @@ use std::{
     time::Duration,
 };
 
-use command_group::AsyncGroupChild;
 use log_types::{ActionType, FileChange, NormalizedEntryError};
 use serde_json::{Value, json};
 
@@ -36,6 +35,7 @@ use crate::{
     executors::{
         CancellationToken, ExecutorError, OutcomeSender, RunOutcome, SpawnedChild, TurnReport,
     },
+    spawn::AgentChild,
     stdout_dup::{LogWriter, create_stdout_pipe_writer},
 };
 
@@ -246,7 +246,7 @@ pub struct Approvals {
 /// Drive `turn` over the ACP server running in `child` and return the run.
 pub fn start(
     profile: &'static AcpProfile,
-    mut child: AsyncGroupChild,
+    mut child: AgentChild,
     approvals: Approvals,
     turn: Turn,
 ) -> Result<SpawnedChild, ExecutorError> {

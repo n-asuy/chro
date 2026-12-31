@@ -101,7 +101,9 @@ const LOCKED_READS: &[(&str, &str)] = &[
     ("/rpc/mcp-config", "executor=CLAUDE_CODE"),
     ("/rpc/executor/profile", ""),
     ("/rpc/executor/question-tool", ""),
+    ("/rpc/remote-hosts", ""),
     ("/rpc/cloud/status", ""),
+    ("/rpc/cloud/sessions/:task_id", ""),
     ("/rpc/cloud/sessions/:task_id/waiting-result", ""),
     ("/rpc/automations", ""),
     ("/rpc/automations/:id", ""),
@@ -221,6 +223,8 @@ enum Expect {
     Applied,
     /// Reached its handler, which answered this about the fixture's state.
     Refused(&'static str),
+    /// The desktop alone can decide how to apply a Cloud result.
+    Forbidden,
 }
 
 /// Answer of the cloud sign-in writes in the fixture.
@@ -567,7 +571,7 @@ fn locked_writes() -> Vec<(Method, &'static str, Option<Value>, Expect)> {
             Method::POST,
             "/rpc/cloud/sessions/:task_id/waiting-result/resolution",
             Some(json!({"task_run_id": Uuid::nil(), "choice": "keep"})),
-            Refused("bad request: The cloud result was already dealt with"),
+            Forbidden,
         ),
         (
             Method::PATCH,
@@ -965,6 +969,14 @@ async fn listed_rpc_responses_keep_their_locked_shapes() {
     let app = test_support::app().await;
     let project = app.project("repo").await;
     let task = app.task(&project, "Locked session").await;
+    app.isolate_remote_hosts();
+    let url = test_support::fake_remote_host("sk-fixture", "done").await;
+    app.state
+        .runtime()
+        .remote_hosts()
+        .add("Build box", &url, "sk-fixture")
+        .await
+        .unwrap();
     let referenced = app.task(&project, "Referenced session").await;
     // Non-empty lists wherever the fixture can provide them, so element
     // shapes are locked too: a referenced session, an attached image, an
@@ -1115,6 +1127,7 @@ async fn listed_rpc_writes_accept_the_bodies_phones_send() {
         }
         let (status, bytes) = call(&router, method.clone(), &uri, body.as_ref()).await;
         let ok = match expect {
+            Expect::Forbidden => status == StatusCode::FORBIDDEN,
             Expect::Missing => status == StatusCode::NOT_FOUND,
             Expect::Applied => status.is_success(),
             Expect::Refused(answer) => {

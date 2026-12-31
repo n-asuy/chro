@@ -5,6 +5,8 @@ use std::time::Duration;
 
 use command_group::AsyncGroupChild;
 
+use crate::spawn::AgentChild;
+
 /// How long each termination signal is given before the next, stronger one.
 #[cfg(unix)]
 pub const TERMINATE_STEP: Duration = Duration::from_secs(2);
@@ -34,7 +36,7 @@ impl ProcessExit {
 }
 
 /// A spawned executor and its process group.
-pub struct ExecutionProcess(AsyncGroupChild);
+pub struct ExecutionProcess(AgentChild);
 
 impl std::fmt::Debug for ExecutionProcess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -95,6 +97,12 @@ impl ExecutionProcess {
 
 impl From<AsyncGroupChild> for ExecutionProcess {
     fn from(child: AsyncGroupChild) -> Self {
+        Self(child.into())
+    }
+}
+
+impl From<AgentChild> for ExecutionProcess {
+    fn from(child: AgentChild) -> Self {
         Self(child)
     }
 }

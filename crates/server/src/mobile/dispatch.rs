@@ -267,6 +267,16 @@ fn refusal(request: &Request) -> Option<DeviceForbidden> {
     let Some(entry) = entry else {
         return Some(DeviceForbidden::NotListed);
     };
+    // The same GET also discovers unregistered aliases in the desktop's
+    // SSH config. Only the registered host list belongs in the composer.
+    if entry.template == server_contract::paths::REMOTE_HOSTS
+        && request.uri().query().is_some_and(|query| {
+            form_urlencoded::parse(query.as_bytes())
+                .any(|(key, value)| key == "source" && value != "registered")
+        })
+    {
+        return Some(DeviceForbidden::NotListed);
+    }
     let granted = request.extensions().get::<GrantedScopes>();
     entry
         .scope

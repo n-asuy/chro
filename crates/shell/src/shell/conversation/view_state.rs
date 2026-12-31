@@ -356,6 +356,12 @@ impl ConversationViewState {
         }
     }
 
+    pub(in crate::shell) fn composing_find_input(&self, window: &Window, cx: &App) -> bool {
+        self.find_inputs.values().any(|input| {
+            input.read(cx).focus_handle().is_focused(window) && input.read(cx).is_composing()
+        })
+    }
+
     pub(in crate::shell) fn any_find_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.find_inputs
             .values()

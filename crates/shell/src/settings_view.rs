@@ -95,13 +95,14 @@ pub enum SettingsSection {
     Mobile,
     Agents,
     /// Where sessions run, and the remote hosts while their beta is on.
+    CloudLocations,
     Connections,
     Plugins,
     Developer,
 }
 
 impl SettingsSection {
-    pub const ALL: [(Self, &'static str, Option<T>); 11] = [
+    pub const ALL: [(Self, &'static str, Option<T>); 12] = [
         (Self::General, "general", Some(T::SettingsTabsGeneral)),
         (
             Self::Appearance,
@@ -118,6 +119,11 @@ impl SettingsSection {
         (Self::Mobile, "mobile", Some(T::SettingsTabsMobile)),
         (Self::Mcp, "mcp", Some(T::SettingsTabsMcp)),
         (Self::Agents, "agents", Some(T::SettingsTabsAgents)),
+        (
+            Self::CloudLocations,
+            "cloud-locations",
+            Some(T::SettingsTabsCloudLocations),
+        ),
         (
             Self::Connections,
             "connections",
@@ -145,6 +151,9 @@ impl SettingsSection {
             .expect("registered settings pane")
     }
     pub fn from_control(control: &str) -> Option<Self> {
+        if matches!(control, "cloud" | "locations") {
+            return Some(Self::CloudLocations);
+        }
         if control == LEGACY_BACKEND_KEY {
             return Some(Self::Developer);
         }
@@ -168,6 +177,7 @@ pub struct SettingsCallbacks {
     pub on_mobile: SettingsClick,
     pub on_mcp: SettingsClick,
     pub on_agents: SettingsClick,
+    pub on_cloud_locations: SettingsClick,
     pub on_connections: SettingsClick,
     pub on_plugins: SettingsClick,
     pub on_developer: SettingsClick,
@@ -198,6 +208,7 @@ pub struct SettingsPanels {
     pub agents: AnyElement,
     /// Settings › 一般 › バックグラウンドと起動.
     pub background: AnyElement,
+    pub cloud_locations: AnyElement,
     /// Settings › 接続.
     pub connections: AnyElement,
     pub plugins: AnyElement,
@@ -237,6 +248,7 @@ pub fn settings_pane(
         dictation,
         agents,
         background,
+        cloud_locations,
         connections,
         plugins,
         plugin_dialog,
@@ -261,6 +273,7 @@ pub fn settings_pane(
         on_mobile,
         on_mcp,
         on_agents,
+        on_cloud_locations,
         on_connections,
         on_plugins,
         on_developer,
@@ -639,6 +652,9 @@ pub fn settings_pane(
             root.document_child(pi_credentials)
         })
         .when(active_section == SettingsSection::Plugins, |root| root.document_child(plugins))
+        .when(active_section == SettingsSection::CloudLocations, |root| {
+            root.document_child(cloud_locations)
+        })
         .when(active_section == SettingsSection::Connections, |root| {
             root.document_child(connections)
         })
@@ -973,6 +989,7 @@ pub fn settings_pane(
                         (SettingsSection::Mobile, on_mobile),
                         (SettingsSection::Mcp, on_mcp),
                         (SettingsSection::Agents, on_agents),
+                        (SettingsSection::CloudLocations, on_cloud_locations),
                         (SettingsSection::Connections, on_connections),
                         (SettingsSection::Plugins, on_plugins),
                         (SettingsSection::Developer, on_developer),
@@ -1315,16 +1332,21 @@ mod pane_registry_tests {
         }
         assert_eq!(SettingsSection::Mobile.label(Locale::En), "Mobile");
         assert_eq!(SettingsSection::Connections.label(Locale::Ja), "接続");
-        // Connections sits right after Agents.
+        assert_eq!(
+            SettingsSection::CloudLocations.label(Locale::En),
+            "Cloud & locations"
+        );
+        assert_eq!(SettingsSection::CloudLocations.key(), "cloud-locations");
         let order = SettingsSection::ALL.map(|(section, _, _)| section);
         let agents = order
             .iter()
             .position(|section| *section == SettingsSection::Agents)
             .unwrap();
-        assert_eq!(order[agents + 1], SettingsSection::Connections);
-        assert_eq!(order[agents + 2], SettingsSection::Plugins);
+        assert_eq!(order[agents + 1], SettingsSection::CloudLocations);
+        assert_eq!(order[agents + 2], SettingsSection::Connections);
+        assert_eq!(order[agents + 3], SettingsSection::Plugins);
         assert_eq!(SettingsSection::Plugins.label(Locale::En), "Plugins");
-        assert_eq!(order[agents + 3], SettingsSection::Developer);
+        assert_eq!(order[agents + 4], SettingsSection::Developer);
         let labels = SettingsSection::ALL.map(|(section, _, _)| section.label(Locale::Ja));
         assert_eq!(
             labels,
@@ -1337,6 +1359,7 @@ mod pane_registry_tests {
                 "モバイル",
                 "MCP",
                 "Agents",
+                "Cloud・接続先",
                 "接続",
                 "プラグイン",
                 "開発用"

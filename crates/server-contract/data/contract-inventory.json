@@ -309,6 +309,18 @@
     },
     {
       "method": "GET",
+      "path": "/rpc/cloud/vm",
+      "handler": "vm",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "CloudVmView",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "GET",
       "path": "/rpc/developer/archived-worktrees",
       "handler": "get_archived_worktrees",
       "source": "crates/server/src/routes/rpc/developer.rs",
@@ -2027,6 +2039,66 @@
       "request_body_type": "Resolution",
       "response_body_type": "CloudResolution",
       "path_type": "Uuid",
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/vm/wake",
+      "handler": "vm_wake",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": null,
+      "response_body_type": "CloudVmView",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/vm/sleep",
+      "handler": "vm_sleep",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "CloudVmRevisionRequest",
+      "response_body_type": "CloudVmView",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/vm/resize",
+      "handler": "vm_resize",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "CloudVmResizeRequest",
+      "response_body_type": "CloudVmView",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/vm/reset",
+      "handler": "vm_reset",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "CloudVmRevisionRequest",
+      "response_body_type": "CloudVmView",
+      "path_type": null,
+      "query_type": null
+    },
+    {
+      "method": "POST",
+      "path": "/rpc/cloud/vm/agent-sign-in/:agent/:action",
+      "handler": "vm_agent_sign_in_action",
+      "source": "crates/server/src/routes/rpc/cloud.rs",
+      "transport": "http",
+      "parent_ids": [],
+      "request_body_type": "CloudSignInAction",
+      "response_body_type": "Value",
+      "path_type": "(String, String)",
       "query_type": null
     },
     {

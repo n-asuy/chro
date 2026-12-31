@@ -52,6 +52,203 @@ pub(crate) use constants::MAX_IMAGE_UPLOAD_BYTES;
 pub(crate) use errors::ApiError;
 pub(crate) use helpers::format_system_time;
 
+/// Shared by all sessions on one guest. State probes do not count as use.
+#[derive(Clone)]
+struct GuestActivity(std::sync::Arc<std::sync::Mutex<GuestIdle>>);
+
+struct GuestIdle {
+    since: std::time::Instant,
+    transfers: u32,
+    paused: bool,
+}
+
+impl GuestIdle {
+    fn observe(
+        &mut self,
+        now: std::time::Instant,
+        turns: u32,
+        sign_ins: u32,
+        clients: u32,
+    ) -> bool {
+        if turns != 0 || sign_ins != 0 || clients != 0 || self.transfers != 0 {
+            self.since = now;
+            return false;
+        }
+        let minutes = server_contract::CLOUD_IDLE_TIMEOUT_MINUTES;
+        !self.paused
+            && now.saturating_duration_since(self.since)
+                >= std::time::Duration::from_secs(u64::from(minutes) * 60)
+    }
+}
+
+/// A guest can request a normal stop only for its own boot. Never follow a
+/// redirect with the management credential or put it in a URL or log.
+struct IdleNotifier {
+    client: reqwest::Client,
+    url: reqwest::Url,
+    token: String,
+    generation: u64,
+    notified: bool,
+    retry_at: Option<std::time::Instant>,
+}
+
+impl IdleNotifier {
+    fn configured(get: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let base = get("CHRO_CLOUD_CONTROL_PLANE_URL")?;
+        let mut url = local_runtime::cloud::validate_url(&base).ok()?;
+        let id = get("CHRO_CLOUD_INSTANCE_ID").or_else(|| get("CHRO_INSTANCE_ID"))?;
+        let token = get("CHRO_CLOUD_OPS_TOKEN").or_else(|| get("INSTANCE_OPS_TOKEN"))?;
+        let generation = get("CHRO_CLOUD_GENERATION")
+            .or_else(|| get("CHRO_BOOT_GENERATION"))?
+            .parse()
+            .ok()?;
+        if generation == 0
+            || token.trim().is_empty()
+            || id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return None;
+        }
+        url.path_segments_mut()
+            .ok()?
+            .pop_if_empty()
+            .extend(["v1", "instances", &id, "idle"]);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(std::time::Duration::from_secs(40))
+            .build()
+            .ok()?;
+        Some(Self {
+            client,
+            url,
+            token,
+            generation,
+            notified: false,
+            retry_at: None,
+        })
+    }
+
+    async fn observe(&mut self, idle: bool, now: std::time::Instant) {
+        if !idle {
+            self.notified = false;
+            self.retry_at = None;
+            return;
+        }
+        if self.notified || self.retry_at.is_some_and(|deadline| now < deadline) {
+            return;
+        }
+        self.notified = self
+            .client
+            .post(self.url.clone())
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({"generation": self.generation}))
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        if !self.notified {
+            self.retry_at = Some(now + std::time::Duration::from_secs(60));
+            tracing::warn!("Cloud idle notification was not acknowledged");
+        }
+    }
+}
+
+impl GuestActivity {
+    fn new() -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(GuestIdle {
+            since: std::time::Instant::now(),
+            transfers: 0,
+            paused: false,
+        })))
+    }
+
+    fn admit(&self) -> Result<GuestTransfer, axum::http::StatusCode> {
+        let mut idle = self.0.lock().unwrap();
+        if idle.paused {
+            return Err(axum::http::StatusCode::CONFLICT);
+        }
+        idle.transfers += 1;
+        Ok(GuestTransfer {
+            activity: self.clone(),
+        })
+    }
+
+    fn pause(&self) -> u32 {
+        let mut idle = self.0.lock().unwrap();
+        idle.paused = true;
+        idle.transfers
+    }
+
+    fn resume(&self) {
+        let mut idle = self.0.lock().unwrap();
+        idle.paused = false;
+        idle.since = std::time::Instant::now();
+    }
+
+    async fn monitor(self, state: AppState, mut notifier: Option<IdleNotifier>) {
+        let mut changes = state.runtime().events().subscribe_runs();
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            tokio::select! {
+                _ = timer.tick() => {}
+                _ = changes.recv() => {
+                    self.0.lock().unwrap().since = std::time::Instant::now();
+                }
+            }
+            // If SQLite is unavailable, start the idle interval over.
+            let turns = state.running_turns().await.unwrap_or(1);
+            let sign_ins = state.agent_sign_ins.active_count().await;
+            let now = std::time::Instant::now();
+            let idle =
+                self.0
+                    .lock()
+                    .unwrap()
+                    .observe(now, turns, sign_ins, state.connected_clients());
+            if let Some(notifier) = &mut notifier {
+                notifier.observe(idle, now).await;
+            }
+        }
+    }
+}
+
+struct GuestTransfer {
+    activity: GuestActivity,
+}
+
+impl Drop for GuestTransfer {
+    fn drop(&mut self) {
+        let mut idle = self.activity.0.lock().unwrap();
+        idle.transfers -= 1;
+        idle.since = std::time::Instant::now();
+    }
+}
+
+fn guest_work(method: &axum::http::Method, path: &str) -> bool {
+    path.starts_with("/git/")
+        || (path.starts_with("/rpc/cloud/")
+            && (*method != axum::http::Method::GET || path.ends_with("/agent-session")))
+        || (path.starts_with("/rpc/agent-sign-in/") && *method == axum::http::Method::POST)
+}
+
+async fn track_guest_work(
+    axum::Extension(activity): axum::Extension<GuestActivity>,
+    request: axum::extract::Request,
+    next: middleware::Next,
+) -> Result<axum::response::Response, axum::http::StatusCode> {
+    use futures::StreamExt;
+    if !guest_work(request.method(), request.uri().path()) {
+        return Ok(next.run(request).await);
+    }
+    let transfer = activity.admit()?;
+    // Git and LFS can spend most of the request streaming the response.
+    Ok(next.run(request).await.map(move |body| {
+        axum::body::Body::from_stream(body.into_data_stream().inspect(move |_| {
+            let _ = &transfer;
+        }))
+    }))
+}
+
 /// Raise this process's open descriptor limit to the hard maximum and report
 /// the limit left in effect. macOS launches apps with a soft limit of 256,
 /// which a workspace of native views, live streams and agent processes
@@ -366,10 +563,18 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     // session token of one turn, so it sits outside the sidecar bearer: an
     // agent never holds the app's own credential.
     let operator_api = operator::router(state.clone()).with_state(state.clone());
-    let mut app = api_routes
+    let mut protected = api_routes
         .await
         .context("route table construction failed")?
-        .with_state(state.clone())
+        .with_state(state.clone());
+    let notifier = IdleNotifier::configured(|key| std::env::var(key).ok());
+    let guest = (state.agent_sign_ins.enabled() || notifier.is_some()).then(GuestActivity::new);
+    if let Some(activity) = &guest {
+        protected = protected
+            .layer(middleware::from_fn(track_guest_work))
+            .layer(axum::Extension(activity.clone()));
+    }
+    let mut app = protected
         .fallback(routes::frontend::serve_fallback)
         .layer(axum::Extension(
             web_bundle.await.context("web bundle indexing failed")?,
@@ -433,8 +638,16 @@ pub async fn run(args: ServerArgs) -> anyhow::Result<()> {
     let closing = tokio_util::sync::CancellationToken::new();
     let deadline = closing.clone();
     let previews = state.previews.clone();
+    let guest_state = state.clone();
+    let monitor = async move {
+        if let Some(activity) = guest {
+            activity.monitor(guest_state, notifier).await;
+        }
+        std::future::pending::<()>().await
+    };
     let shutdown = async move {
         tokio::select! {
+            _ = monitor => unreachable!(),
             _ = state.wait_for_drain() => info!("backend idle, shutting down"),
             _ = shutdown_signal() => info!("received shutdown signal"),
             _ = parent_watch::parent_lost(parent_pid) => {

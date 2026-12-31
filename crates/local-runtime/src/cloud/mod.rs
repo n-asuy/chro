@@ -7,8 +7,8 @@ pub mod lfs;
 pub mod transport;
 pub mod workstate;
 pub use auth::{
-    begin_sign_in, cancel_sign_in, sign_in, sign_out, start_sign_in, status, CloudSettings,
-    CloudStatus,
+    begin_sign_in, cancel_sign_in, sign_in, sign_out, start_sign_in, status, validate_url,
+    CloudSettings, CloudStatus,
 };
 pub use git::{git, git_env, git_output};
 
@@ -28,18 +28,117 @@ pub struct CloudClient {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Instance {
     pub id: String,
+    #[serde(default, deserialize_with = "nullable_string")]
     pub session_id: String,
     pub state: String,
+    #[serde(default, deserialize_with = "nullable_string")]
     pub endpoint: String,
+    #[serde(default = "default_size")]
+    pub size: String,
+    #[serde(default)]
+    pub desired_size: Option<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub session_ids: Vec<String>,
+    #[serde(default)]
+    pub monthly_usage: Option<CloudMonthlyUsage>,
+    #[serde(default)]
     pub failure_reason: Option<String>,
 }
 
+pub use server_contract::CloudVmMonthlyUsage as CloudMonthlyUsage;
+
+fn default_size() -> String {
+    "medium".into()
+}
+
+fn nullable_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
+pub(crate) fn urlencoding_component(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (byte as char).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
+}
+
+fn segment(id: &str) -> Result<String> {
+    if matches!(id.trim(), "" | "." | "..") {
+        bail!("Invalid Cloud identifier");
+    }
+    Ok(urlencoding_component(id))
+}
+
+impl Instance {
+    fn validate(&self, id: &str, session: Option<&str>) -> Result<()> {
+        if self.id != id {
+            bail!("Cloud returned another instance");
+        }
+        if session.is_some_and(|expected| self.session_id != expected) {
+            bail!("Cloud returned an instance for another session");
+        }
+        if self.state == "ready" {
+            auth::validate_url(&self.endpoint).context("Ready Cloud VM has no valid endpoint")?;
+        }
+        Ok(())
+    }
+}
+
+/// Only guest RPCs carry this binding. Management and VM-wide calls use CloudClient.
+pub struct SessionClient<'a> {
+    client: &'a CloudClient,
+    endpoint: &'a str,
+    session: uuid::Uuid,
+}
+
+impl SessionClient<'_> {
+    pub async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<reqwest::Response> {
+        self.client
+            .send(self.endpoint, method, path, body, Some(self.session))
+            .await
+    }
+
+    pub async fn json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<T> {
+        Ok(self.request(method, path, body).await?.json().await?)
+    }
+}
+
 impl CloudClient {
+    pub fn session<'a>(&'a self, endpoint: &'a str, session: uuid::Uuid) -> SessionClient<'a> {
+        SessionClient {
+            client: self,
+            endpoint,
+            session,
+        }
+    }
+
     pub async fn connect() -> Result<Self> {
         let settings = CloudSettings::load()?;
         let credential_settings = settings.clone();
         let token =
             tokio::task::spawn_blocking(move || auth::load_token(&credential_settings)).await??;
+        Self::from_credentials(settings, token)
+    }
+
+    pub fn from_credentials(settings: CloudSettings, token: String) -> Result<Self> {
+        auth::validate_url(&settings.control_plane_url)?;
         Ok(Self {
             client: Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -57,19 +156,32 @@ impl CloudClient {
         path: &str,
         body: Option<Value>,
     ) -> Result<reqwest::Response> {
+        self.send(base, method, path, body, None).await
+    }
+
+    async fn send(
+        &self,
+        base: &str,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        session: Option<uuid::Uuid>,
+    ) -> Result<reqwest::Response> {
         auth::validate_url(base)?;
         let mut request = self
             .client
             .request(method, format!("{}{path}", base.trim_end_matches('/')))
             .header("cf-access-token", &self.token);
+        if let Some(session) = session {
+            request = request.header("X-Chro-Session-Id", session.to_string());
+        }
         if let Some(body) = body {
             request = request.json(&body);
         }
         let response = request.send().await.context("Cannot reach cloud service")?;
-        reject_signed_out(&response).await?;
+        let response = check_access(response).await?;
         match response.status().as_u16() {
             200..=299 => Ok(response),
-            409 => bail!("Cloud instance limit reached. Stop another cloud session and try again."),
             status => bail!(
                 "Cloud service returned {status}: {}",
                 response
@@ -105,8 +217,9 @@ impl CloudClient {
     }
 
     pub async fn instance(&self, session_id: &str) -> Result<Instance> {
+        segment(session_id)?;
         let base = &self.settings.control_plane_url;
-        let mut instance: Instance = self
+        let instance: Instance = self
             .json(
                 base,
                 Method::POST,
@@ -114,45 +227,145 @@ impl CloudClient {
                 Some(json!({"session_id": session_id})),
             )
             .await?;
+        self.wait_for_vm(instance, Some(session_id)).await
+    }
+
+    /// A machine-wide sign-in may outlive the last associated session.
+    pub async fn wake_for_sign_in(&self, vm: Instance) -> Result<Instance> {
+        self.wait_for_vm(vm, None).await
+    }
+
+    async fn wait_for_vm(&self, mut instance: Instance, session: Option<&str>) -> Result<Instance> {
+        let base = &self.settings.control_plane_url;
+        let id = instance.id.clone();
+        let path = format!("/v1/instances/{}", segment(&id)?);
+        let poll = session
+            .map(segment)
+            .transpose()?
+            .map(|s| format!("{path}?session_id={s}"));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(180);
+        let mut waking = false;
         loop {
-            if instance.session_id != session_id {
-                bail!("Cloud returned an instance for another session");
-            }
+            instance.validate(&id, session)?;
             match instance.state.as_str() {
                 "ready" => {
                     self.wait_until_serving(&instance.endpoint, deadline)
                         .await?;
                     return Ok(instance);
                 }
-                "sleeping" => {
-                    instance = self
-                        .json(
-                            base,
-                            Method::POST,
-                            &format!("/v1/instances/{}/wake", instance.id),
-                            Some(json!({})),
-                        )
-                        .await?;
+                "sleeping" if !waking => {
+                    waking = true;
+                    instance = match session {
+                        Some(session_id) => {
+                            self.json(
+                                base,
+                                Method::POST,
+                                &format!("{path}/wake"),
+                                Some(json!({"session_id": session_id})),
+                            )
+                            .await?
+                        }
+                        None => self.wake_vm(&id).await?,
+                    };
+                    continue;
                 }
                 "failed" | "destroying" => bail!(
                     "Cloud instance {}: {}",
                     instance.state,
                     instance.failure_reason.unwrap_or_default()
                 ),
-                "provisioning" => {}
+                "sleeping" | "provisioning" | "starting" | "stopping" | "resizing" => {}
                 other => bail!("Unknown cloud instance state: {other}"),
             }
             pause_before(deadline).await?;
-            instance = self
-                .json(
-                    base,
-                    Method::GET,
-                    &format!("/v1/instances/{}", instance.id),
-                    None,
-                )
-                .await?;
+            instance = match &poll {
+                Some(path) => self.json(base, Method::GET, path, None).await?,
+                None => self
+                    .vm_summary()
+                    .await?
+                    .context("Cloud VM no longer exists")?,
+            };
         }
+    }
+
+    /// Read only the owner's ledger. Never contact a guest to discover its state.
+    pub async fn vm_summary(&self) -> Result<Option<Instance>> {
+        let response: Value = self
+            .json(
+                &self.settings.control_plane_url,
+                Method::GET,
+                "/v1/instances",
+                None,
+            )
+            .await?;
+        let instance: Option<Instance> = if let Some(one) = response.get("instance") {
+            Option::deserialize(one)?
+        } else {
+            let mut instances: Vec<Instance> = Vec::deserialize(&response["instances"])?;
+            if instances.len() > 1 {
+                bail!("Cloud returned multiple instances for one owner");
+            }
+            instances.pop()
+        };
+        if let Some(vm) = &instance {
+            segment(&vm.id)?;
+            vm.validate(&vm.id, None)?;
+        }
+        Ok(instance)
+    }
+
+    async fn vm_action(&self, id: &str, action: &str, body: Value) -> Result<Instance> {
+        let path = format!("/v1/instances/{}/{action}", segment(id)?);
+        let vm: Instance = self
+            .json(
+                &self.settings.control_plane_url,
+                Method::POST,
+                &path,
+                Some(body),
+            )
+            .await?;
+        vm.validate(id, None)?;
+        Ok(vm)
+    }
+
+    pub async fn wake_vm(&self, id: &str) -> Result<Instance> {
+        self.vm_action(id, "wake", json!({})).await
+    }
+
+    pub async fn sleep_vm(&self, id: &str, revision: u64) -> Result<Instance> {
+        self.vm_action(id, "sleep", json!({"scope":"instance","revision":revision}))
+            .await
+    }
+
+    pub async fn resize_vm(&self, id: &str, size: &str, revision: u64) -> Result<Instance> {
+        self.vm_action(id, "resize", json!({"size":size,"revision":revision}))
+            .await
+    }
+
+    pub async fn reset_vm(&self, id: &str, revision: u64) -> Result<()> {
+        self.request(
+            &self.settings.control_plane_url,
+            Method::DELETE,
+            &format!("/v1/instances/{}", segment(id)?),
+            Some(json!({"scope":"instance","revision":revision})),
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn detach_session(&self, id: &str, session_id: &str) -> Result<()> {
+        self.request(
+            &self.settings.control_plane_url,
+            Method::DELETE,
+            &format!(
+                "/v1/instances/{}/sessions/{}",
+                segment(id)?,
+                segment(session_id)?
+            ),
+            None,
+        )
+        .await?;
+        Ok(())
     }
 
     /// A ready instance is a machine that is on. Its server comes up a moment
@@ -172,8 +385,7 @@ impl CloudClient {
                 .send()
                 .await;
             if let Ok(response) = answer {
-                reject_signed_out(&response).await?;
-                if response.status().is_success() {
+                if check_access(response).await?.status().is_success() {
                     return Ok(());
                 }
             }
@@ -186,10 +398,12 @@ impl CloudClient {
 /// the server and the screen, so the screen's socket lives under its path too.
 pub fn screen_url(instance: &Instance) -> Result<String> {
     let mut url = auth::validate_url(&instance.endpoint)?.join("/_screen/vnc.html")?;
+    let session = segment(&instance.session_id)?;
     url.query_pairs_mut()
+        .append_pair("session_id", &instance.session_id)
         .append_pair("autoconnect", "1")
         .append_pair("resize", "scale")
-        .append_pair("path", "_screen/websockify");
+        .append_pair("path", &format!("_screen/websockify?session_id={session}"));
     Ok(url.into())
 }
 
@@ -205,11 +419,16 @@ async fn pause_before(deadline: tokio::time::Instant) -> Result<()> {
 /// The edge answers a stale token by sending it to the login page, and a
 /// token whose account the policy excludes with 403. Either way the stored
 /// token is useless, so it is dropped and the person signs in again.
-async fn reject_signed_out(response: &reqwest::Response) -> Result<()> {
+async fn check_access(response: reqwest::Response) -> Result<reqwest::Response> {
     let message = match response.status().as_u16() {
         301 | 302 | 303 | 307 | 308 | 401 => "Cloud sign-in expired. Sign in again.",
         403 => "This account cannot use cloud sessions",
-        _ => return Ok(()),
+        404 => bail!("Cloud resource or session mapping not found (404)"),
+        409 => bail!(
+            "Cloud conflict (409): {}",
+            response.text().await.unwrap_or_default()
+        ),
+        _ => return Ok(response),
     };
     let _ = auth::sign_out().await;
     bail!(message)
@@ -226,13 +445,19 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let edge = tokio::spawn(async move {
-            for _ in 0..1 {
+            for bound in [true, false] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut bytes = vec![0; 8192];
                 let size = socket.read(&mut bytes).await.unwrap();
                 let request = String::from_utf8_lossy(&bytes[..size]).to_lowercase();
                 assert!(request.contains("cf-access-token: test-token\r\n"));
                 assert!(!request.contains("cf-access-jwt-assertion"));
+                assert_eq!(request.contains("x-chro-session-id:"), bound);
+                if bound {
+                    assert!(
+                        request.contains(&format!("x-chro-session-id: {}\r\n", uuid::Uuid::nil()))
+                    );
+                }
                 socket
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     .await
@@ -249,7 +474,12 @@ mod tests {
             token: "test-token".into(),
         };
         client
-            .request(&base, Method::GET, "/rpc/cloud/runs/run/snapshot", None)
+            .session(&base, uuid::Uuid::nil())
+            .request(Method::GET, "/rpc/cloud/runs/run/snapshot", None)
+            .await
+            .unwrap();
+        client
+            .request(&base, Method::GET, "/rpc/agent-sign-in", None)
             .await
             .unwrap();
         edge.await.unwrap();
@@ -304,11 +534,16 @@ mod tests {
             session_id: "session-one".into(),
             state: "ready".into(),
             endpoint: "https://one.example.test".into(),
+            size: default_size(),
+            desired_size: None,
+            revision: 0,
+            session_ids: Vec::new(),
+            monthly_usage: None,
             failure_reason: None,
         };
         assert_eq!(
             screen_url(&instance).unwrap(),
-            "https://one.example.test/_screen/vnc.html?autoconnect=1&resize=scale&path=_screen%2Fwebsockify"
+            "https://one.example.test/_screen/vnc.html?session_id=session-one&autoconnect=1&resize=scale&path=_screen%2Fwebsockify%3Fsession_id%3Dsession-one"
         );
     }
     #[tokio::test]
@@ -351,3 +586,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod vm_tests;

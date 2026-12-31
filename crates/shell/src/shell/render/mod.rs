@@ -7259,6 +7259,12 @@ impl ChroShell {
                     on_plugins: Box::new(cx.surface_listener(|shell, _event, _window, cx| {
                         shell.set_settings_section(crate::settings_view::SettingsSection::Plugins,cx)
                     })),
+                    on_cloud_locations: Box::new(cx.surface_listener(|shell, _event, _window, cx| {
+                        shell.set_settings_section(
+                            crate::settings_view::SettingsSection::CloudLocations,
+                            cx,
+                        )
+                    })),
                     on_connections: Box::new(cx.surface_listener(|shell, _event, _window, cx| {
                         shell.set_settings_section(
                             crate::settings_view::SettingsSection::Connections,
@@ -7372,6 +7378,7 @@ impl ChroShell {
                         dictation: self.dictation_settings(cx),
                         agents: self.agents_settings_content(cx),
                         background: self.background_settings_content(cx),
+                        cloud_locations: self.cloud_locations_page(cx),
                         connections: self.connections_page(cx),
                         plugins: self.plugins_page(cx),
                         plugin_dialog: self.plugin_dialog(cx),

@@ -7,8 +7,10 @@ use crate::screens::sessions::store::Workspace;
 use crate::services::composer::{
     picker_rows, AgentKind, BranchOption, CheckoutMode, ModelOption, SkillSummary, Speed,
 };
-use crate::services::sessions::{ComposerReference, ReferenceKind, SessionSummary};
-use crate::theme::{TextStyle, TextStyled, ThemeExt};
+use crate::services::sessions::{
+    ComposerReference, ExecutionLocation, ReferenceKind, SessionSummary,
+};
+use crate::theme::{Appearance, TextStyle, TextStyled, Theme, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::menu::{self, MenuChoice, MenuRow};
 use crate::ui::text_input::TextInput;
@@ -30,6 +32,114 @@ fn present(workspace: &WeakEntity<Workspace>, view: AnyView, tall: bool, cx: &mu
     if let Some(workspace) = workspace.upgrade() {
         let sheets = workspace.read(cx).shell.sheets.clone();
         sheets.update(cx, |sheets, cx| sheets.present(view, tall, cx));
+    }
+}
+
+pub(super) fn location_icon(
+    location: ExecutionLocation,
+    size: f32,
+    color: gpui::Hsla,
+) -> AnyElement {
+    match location {
+        ExecutionLocation::Computer => icon("laptop", size, color).into_any_element(),
+        ExecutionLocation::Cloud => icon("cloud", size, color).into_any_element(),
+        ExecutionLocation::RemoteHost(_) => {
+            glyphs::session_icon("server", size, color).into_any_element()
+        }
+    }
+}
+
+pub struct LocationSheet {
+    model: Entity<ComposerModel>,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl LocationSheet {
+    pub fn view(
+        model: Entity<ComposerModel>,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut App,
+    ) -> AnyView {
+        model.update(cx, |model, cx| model.reload_hosts(cx));
+        cx.new(|cx| {
+            cx.observe(&model, |_, _, cx| cx.notify()).detach();
+            Self { model, workspace }
+        })
+        .into()
+    }
+}
+
+impl Render for LocationSheet {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.palette().clone();
+        let model = self.model.read(cx);
+        let options = model.locations();
+        let selected = model.selected_location(&options).location;
+        let dark = cx.global::<Theme>().appearance == Appearance::Dark;
+        let rows = options.into_iter().enumerate().map(|(index, row)| {
+            let location = row.location;
+            div()
+                .id(ElementId::Name(format!("work-in-{location}").into()))
+                .min_h(px(52.))
+                .px(px(14.))
+                .py(px(9.))
+                .flex()
+                .items_center()
+                .gap(px(13.))
+                .when(index > 0, |row| row.border_t_1().border_color(p.border))
+                .child(location_icon(location, 21., p.t300))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_style(TextStyle::new(16.).weight(500.))
+                        .child(row.name),
+                )
+                .when(location == selected, |row| {
+                    row.child(icon("check", 21., p.primary))
+                })
+                .when(!row.enabled, |row| row.opacity(0.45))
+                .when(row.enabled, |row| {
+                    row.active(|s| s.bg(p.pressed))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.model.update(cx, |m, cx| m.pick_location(location, cx));
+                            dismiss(&this.workspace, cx);
+                        }))
+                })
+        });
+        div()
+            .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
+            .px(px(16.))
+            .pb(px(12.))
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .text_color(p.fg)
+            .child(
+                div()
+                    .text_center()
+                    .text_style(TextStyle::new(17.).weight(600.))
+                    .child("Work in"),
+            )
+            .child(
+                div()
+                    .id("work-in-options")
+                    .max_h(px(420.))
+                    .overflow_y_scroll()
+                    .rounded(px(14.))
+                    .bg(if dark { p.bg80 } else { p.bg })
+                    .children(rows),
+            )
+            .child(
+                div()
+                    .px(px(6.))
+                    .text_style(TextStyle::new(13.).line_height(1.46))
+                    .text_color(p.t300)
+                    .child("Resize, sleep or reset the VM on your Mac."),
+            )
     }
 }
 

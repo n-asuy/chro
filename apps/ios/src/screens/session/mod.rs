@@ -26,7 +26,7 @@ use crate::screens::home::composer::{ComposerModel, ComposerView, Draft};
 use crate::screens::sessions::store::{self as workspaces, Workspace};
 use crate::screens::system::SystemContext;
 use crate::services::composer::{ComposedMessage, Delivery, RuntimeChoice, SessionComposer};
-use crate::services::conversation::cloud_result::CloudResult;
+use crate::services::conversation::cloud_result::{self, CloudResult};
 use crate::services::conversation::links::LinkScope;
 use crate::services::conversation::{
     ApprovalResponse, BranchPoint, ConflictBanner, ConversationFeed, ConversationService, Entry,
@@ -330,6 +330,7 @@ struct ReadingPosition {
 #[derive(Default)]
 struct SessionMemory {
     started: Option<RuntimeChoice>,
+    location: Option<String>,
     composer: Option<Entity<ComposerModel>>,
     steps_open: HashMap<String, bool>,
     tools_open: HashSet<String>,
@@ -350,12 +351,19 @@ struct SessionMemories(HashMap<String, SessionMemory>);
 
 impl Global for SessionMemories {}
 
-pub(crate) fn remember_start(id: &str, runtime: RuntimeChoice, cx: &mut App) {
-    cx.default_global::<SessionMemories>()
+pub(crate) fn remember_start(
+    id: &str,
+    runtime: RuntimeChoice,
+    location: Option<String>,
+    cx: &mut App,
+) {
+    let memory = cx
+        .default_global::<SessionMemories>()
         .0
         .entry(id.to_owned())
-        .or_default()
-        .started = Some(runtime);
+        .or_default();
+    memory.started = Some(runtime);
+    memory.location = location;
 }
 
 /// What the session screen needs of the workspace around it.
@@ -377,23 +385,6 @@ struct FindState {
     index: usize,
 }
 
-/// Only these two decisions affect the conversation when the desktop
-/// refreshes its flags and sign-in status.
-#[derive(Default, PartialEq)]
-struct SessionFeatures {
-    references: bool,
-    cloud: bool,
-}
-
-impl SessionFeatures {
-    fn read(system: &SystemContext) -> Self {
-        Self {
-            references: system.flags.is_enabled(Flag::SessionReferencesPopover),
-            cloud: system.cloud.is_available(),
-        }
-    }
-}
-
 pub struct SessionScreen {
     session_id: String,
     service: ConversationService,
@@ -401,7 +392,7 @@ pub struct SessionScreen {
     /// Takes the screen off the navigation stack (Back).
     on_back: OnBack,
     panels: Option<Rc<Panels>>,
-    features: SessionFeatures,
+    references_enabled: bool,
     _feature_watch: Option<gpui::Task<()>>,
     feed: Option<ConversationFeed>,
     /// What the streams say; `shown()` is what the screen shows.
@@ -445,10 +436,10 @@ pub struct SessionScreen {
     /// The title being edited, and the subscription that commits it on blur.
     title_edit: Option<(Entity<TextInput>, Subscription)>,
     queue_edit: Option<queue::QueueEdit>,
-    /// The cloud result waiting for a choice, while Cloud is on outside chats.
-    cloud_result: Option<CloudResult>,
-    /// Whether a turn ran when the cloud result was last read.
-    cloud_read: Option<bool>,
+    cloud_result: CloudResult,
+    /// Current turn state and the reads scoped to it, cancelled on a transition.
+    cloud_read: Option<(bool, Task<()>)>,
+    location_read: Option<Task<()>>,
     /// Whether this visit's run stream has delivered its initial snapshot.
     runs_synced_on_visit: bool,
     /// Whether the session had an active turn on the previous update.
@@ -597,29 +588,23 @@ impl SessionScreen {
         });
         cx.on_release(|this: &mut Self, cx| this.remember(cx))
             .detach();
-        let (features, feature_watch) = system.map_or_else(Default::default, |system| {
+        let (references_enabled, feature_watch) = system.map_or_else(Default::default, |system| {
             let mut flags = system.flags.changes();
-            let mut cloud = system.cloud.changes();
-            let initial = SessionFeatures::read(&system);
-            let watch = cx.spawn(async move |this, cx| loop {
-                let changed = tokio::select! {
-                    change = flags.changed() => change,
-                    change = cloud.changed() => change,
-                };
-                if changed.is_err() {
-                    break;
-                }
-                let features = SessionFeatures::read(&system);
-                if this
-                    .update(cx, |this, cx| {
-                        if this.features != features {
-                            this.features = features;
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
-                    break;
+            let initial = system.flags.is_enabled(Flag::SessionReferencesPopover);
+            let watch = cx.spawn(async move |this, cx| {
+                while flags.changed().await.is_ok() {
+                    let enabled = system.flags.is_enabled(Flag::SessionReferencesPopover);
+                    if this
+                        .update(cx, |this, cx| {
+                            if this.references_enabled != enabled {
+                                this.references_enabled = enabled;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             });
             (initial, Some(watch))
@@ -630,15 +615,21 @@ impl SessionScreen {
         })
         .detach();
         let connection = workspace.read(cx).connection.clone();
-        cx.observe(&connection, |_, _, cx| cx.notify()).detach();
+        cx.observe(&connection, |this, _, cx| {
+            this.cloud_read = None;
+            this.location_read = None;
+            cx.notify();
+        })
+        .detach();
 
         let mut screen = Self {
+            cloud_result: service.cloud_result(&session_id),
             session_id,
             service,
             shell,
             on_back,
             panels,
-            features,
+            references_enabled,
             _feature_watch: feature_watch,
             feed: Some(feed),
             streamed,
@@ -670,8 +661,8 @@ impl SessionScreen {
             pending_jump_run: None,
             title_edit: None,
             queue_edit: None,
-            cloud_result: None,
             cloud_read: None,
+            location_read: None,
             runs_synced_on_visit,
             was_running: is_active_turn,
             covered_bottom: px(0.),
@@ -907,8 +898,7 @@ impl SessionScreen {
         cx.notify();
     }
 
-    /// Once the session's project is known: the media its replies name, and
-    /// the cloud result outside chats.
+    /// Once the session's project is known, follow the media its replies name.
     fn adopt_project(&mut self, cx: &mut Context<Self>) {
         let Some(project_id) = self.project_id(cx) else {
             return;
@@ -923,11 +913,6 @@ impl SessionScreen {
                 self.panels.clone(),
                 cx.entity().downgrade(),
             ));
-        }
-        if self.cloud_result.is_none() {
-            let result = self.service.cloud_result(&self.session_id);
-            crate::services::model::notify_on_change(result.changes(), cx);
-            self.cloud_result = Some(result);
         }
     }
 
@@ -980,12 +965,7 @@ impl SessionScreen {
 
     /// The Refs button follows the desktop's `session_references_popover` flag.
     fn offers_references(&self) -> bool {
-        self.features.references
-    }
-
-    /// single-agent-session.tsx: the cloud result shows while Cloud is on, outside chats.
-    fn shows_cloud_result(&self, cx: &App) -> bool {
-        self.features.cloud && !self.is_scratch(cx)
+        self.references_enabled
     }
 
     /// Opens another session (a fork's source, a referenced or continued session).
@@ -1179,6 +1159,9 @@ impl SessionScreen {
     /// Send, or queue while a turn runs or earlier messages wait. Words
     /// being dictated go in first.
     fn submit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        if self.cloud_result.blocks_send() {
+            return;
+        }
         let target = self.composer.read(cx).dictation_target();
         let dictation = crate::bridge::dictation::Dictation::shared(cx);
         if dictation.read(cx).phase().target() != Some(target.as_ref()) {
@@ -1198,7 +1181,8 @@ impl SessionScreen {
     /// given back if the desktop refuses it.
     fn send_draft(&mut self, cx: &mut Context<Self>) {
         let composer = self.composer.read(cx);
-        if composer.is_empty(cx)
+        if self.cloud_result.blocks_send()
+            || composer.is_empty(cx)
             || composer.is_uploading()
             || self.is_submitting
             || self.is_offline(cx)
@@ -1238,12 +1222,19 @@ impl SessionScreen {
             let model = self.composer.read(cx);
             (model.services().composer.clone(), model.project_id.clone())
         };
+        let cloud_result = self.cloud_result.clone();
         let composer_model = self.composer.clone();
         let shell = self.shell.clone();
         let session_id = self.session_id.clone();
         cx.spawn(async move |this, cx| {
             let result = async {
                 let payload = composer.payload(&project, &message).await?;
+                if cloud_result.blocks_send() {
+                    return Err(crate::api::ApiError::new(
+                        server_contract::operator::ErrorCode::InvalidRequest,
+                        cloud_result::text::HINT,
+                    ));
+                }
                 composer.deliver(&session_id, &payload, delivery).await
             }
             .await;
@@ -1294,7 +1285,7 @@ impl SessionScreen {
     /// Retry on an error that stopped a turn: prompts the agent to take it up
     /// again with the composer's runtime, leaving the draft as it is.
     fn retry(&mut self, prompt: &str, _: &mut Window, cx: &mut Context<Self>) {
-        if self.is_submitting || self.is_offline(cx) {
+        if self.cloud_result.blocks_send() || self.is_submitting || self.is_offline(cx) {
             return;
         }
         let message = ComposedMessage {
@@ -1589,21 +1580,42 @@ impl SessionScreen {
         cx.notify();
     }
 
-    /// Reads the cloud result again whenever a turn of the session starts or ends.
+    /// The Mac can resolve a hold without starting a turn. Keep reading while
+    /// held, including after sign-out, and stop polling when the screen closes.
     fn refresh_cloud_result(&mut self, cx: &mut Context<Self>) {
-        if !self.shows_cloud_result(cx) {
+        if self.is_scratch(cx) || self.is_offline(cx) {
             return;
         }
         let running = self.streamed.is_running();
-        if self.cloud_read == Some(running) {
+        if self
+            .cloud_read
+            .as_ref()
+            .is_some_and(|(last, _)| *last == running)
+        {
             return;
         }
-        let Some(result) = &self.cloud_result else {
-            return;
-        };
-        self.cloud_read = Some(running);
-        let refresh = result.refresh();
-        cx.spawn(async move |_, _| refresh.await).detach();
+        let composer = self.composer.read(cx).services().composer.clone();
+        let session = self.session_id.clone();
+        self.location_read = Some(cx.spawn(async move |this, cx| {
+            if let Ok(name) = composer.session_location(&session).await {
+                this.update(cx, |this, cx| {
+                    this.memory.location = name;
+                    cx.notify();
+                })
+                .ok();
+            }
+        }));
+        let result = self.cloud_result.clone();
+        let mut read = result.refresh();
+        let task = cx.spawn(async move |this, cx| loop {
+            read.await;
+            if this.update(cx, |_, cx| cx.notify()).is_err() || !result.blocks_send() {
+                break;
+            }
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            read = result.refresh();
+        });
+        self.cloud_read = Some((running, task));
     }
 }
 
@@ -2048,9 +2060,9 @@ impl SessionScreen {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let cloud = self
-            .shows_cloud_result(cx)
-            .then(|| notices::cloud_result(self, cx))
-            .flatten();
+            .cloud_result
+            .on_hold()
+            .then(|| notices::cloud_result(cx));
         let banner = shown
             .branch
             .conflict
@@ -2338,7 +2350,7 @@ mod launch_tests {
             cx.set_global(ActiveWorkspace(workspace.downgrade()));
             let mut runtime = RuntimeChoice::new(AgentKind("ANTIGRAVITY".into()));
             runtime.model = Some("Gemini 4 Neon".into());
-            remember_start("s1", runtime.clone(), cx);
+            remember_start("s1", runtime.clone(), None, cx);
             let screen = SessionScreen::new(
                 "s1".into(),
                 SessionContext {

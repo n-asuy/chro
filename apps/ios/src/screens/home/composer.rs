@@ -3,19 +3,22 @@
 //! above it. Home and New session use it as it is; a session's conversation
 //! gives it its queue and its Send / Add to queue / Stop through [`ComposerParts`].
 use super::pickers::{
-    BranchSheet, CheckoutSheet, ContextLevel, ContextPicker, ContextSheet, ModelSheet,
+    BranchSheet, CheckoutSheet, ContextLevel, ContextPicker, ContextSheet, LocationSheet,
+    ModelSheet,
 };
 use crate::api::ApiError;
 use crate::bridge::dictation::transcript::space_between;
 use crate::bridge::dictation::Dictation;
 use crate::bridge::photos::{ImageType, PickedPhoto};
 use crate::screens::sessions::store::{Workspace, WorkspaceServices};
+use crate::services::cloud::CloudAccess;
 use crate::services::composer::{
-    resolve_base_branch, AgentKind, BranchOption, CheckoutMode, ComposedMessage, Effort,
-    ExecutorLocks, ModelOption, RuntimeChoice, SessionComposer, UploadedImage,
+    location_options, resolve_base_branch, AgentKind, BranchOption, CheckoutMode, ComposedMessage,
+    Effort, ExecutorLocks, LocationOption, ModelOption, RuntimeChoice, SessionComposer,
+    UploadedImage,
 };
 use crate::services::sessions::{
-    ComposerReference, ExecutionLocation, NewSessionRequest, ReferenceKind, SessionSummary,
+    ComposerReference, ExecutionLocation, NewSessionRequest, ReferenceKind,
 };
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::dictation::{self as dictation_ui, composer_target, DeliverWords};
@@ -98,6 +101,13 @@ pub struct Draft {
     pub photos: Vec<ComposerPhoto>,
 }
 
+/// Header and runtime to show until the first updates from the Mac.
+pub struct StartedSession {
+    pub id: String,
+    pub runtime: RuntimeChoice,
+    pub location: Option<String>,
+}
+
 /// The state of one composer. Home and New session share it per project, so
 /// the draft survives leaving and reopening a project's launcher; a session
 /// keeps its own for as long as the app runs.
@@ -125,6 +135,10 @@ pub struct ComposerModel {
     pub base_branch: Option<String>,
     pub branches: Vec<BranchOption>,
     pub use_worktree: bool,
+    cloud: Option<CloudAccess>,
+    hosts: Vec<server_contract::RemoteHostDetails>,
+    host_load: Option<Task<()>>,
+    location: ExecutionLocation,
     /// Until the desktop says otherwise, a project's folder is a Git repository.
     pub is_repository: bool,
     pub models: Vec<ModelOption>,
@@ -185,6 +199,10 @@ impl ComposerModel {
             base_branch: None,
             branches: Vec::new(),
             use_worktree: true,
+            cloud: None,
+            hosts: Vec::new(),
+            host_load: None,
+            location: ExecutionLocation::Computer,
             is_repository: true,
             models,
             is_sending: false,
@@ -255,9 +273,59 @@ impl ComposerModel {
         cx.notify();
     }
 
+    pub fn follow_cloud(&mut self, cloud: CloudAccess, cx: &mut Context<Self>) {
+        if !self.is_scratch && !self.follows_session {
+            crate::services::model::notify_on_change(cloud.changes(), cx);
+            crate::services::model::notify_on_change(cloud.flags().changes(), cx);
+            self.cloud = Some(cloud);
+        }
+    }
+
+    pub(super) fn reload_hosts(&mut self, cx: &mut Context<Self>) {
+        if self.is_scratch || self.follows_session {
+            return;
+        }
+        let composer = self.services.composer.clone();
+        self.host_load = Some(cx.spawn(async move |this, cx| {
+            let hosts = composer.remote_hosts().await.unwrap_or_default();
+            this.update(cx, |this, cx| {
+                this.hosts = hosts;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    pub(super) fn locations(&self) -> Vec<LocationOption> {
+        location_options(
+            self.cloud.as_ref().is_some_and(CloudAccess::is_available),
+            &self.runtime.agent,
+            &self.hosts,
+        )
+    }
+
+    pub(super) fn selected_location<'a>(&self, rows: &'a [LocationOption]) -> &'a LocationOption {
+        // The first option is always This Mac, including after changing agents.
+        rows.iter()
+            .find(|row| row.location == self.location && row.enabled)
+            .unwrap_or(&rows[0])
+    }
+
+    pub(super) fn pick_location(&mut self, location: ExecutionLocation, cx: &mut Context<Self>) {
+        if self
+            .locations()
+            .iter()
+            .any(|row| row.location == location && row.enabled)
+        {
+            self.location = location;
+            cx.notify();
+        }
+    }
+
     /// The catalogue; for a launcher also the default runtime of an untouched
     /// draft and the branches.
     pub fn load(&mut self, cx: &mut Context<Self>) {
+        self.reload_hosts(cx);
         let services = self.services.clone();
         if !self.follows_session && !self.user_chose_runtime {
             let composer = services.composer.clone();
@@ -547,10 +615,11 @@ impl ComposerModel {
 
     /// Starts the session; on success the draft is cleared. Photos are
     /// uploaded first.
-    pub fn send(
-        &mut self,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<(SessionSummary, RuntimeChoice), ApiError>> {
+    pub fn send(&mut self, cx: &mut Context<Self>) -> Task<Result<StartedSession, ApiError>> {
+        let rows = self.locations();
+        let selected = self.selected_location(&rows);
+        let location =
+            (selected.location != ExecutionLocation::Computer).then(|| selected.name.clone());
         let prompt = self.text(cx).trim().to_owned();
         let photos = self.photos.clone();
         let mut request = NewSessionRequest {
@@ -563,11 +632,11 @@ impl ComposerModel {
                 self.base_branch.clone()
             },
             use_worktree: !self.is_scratch && self.use_worktree,
-            // Cloud is offered once Cloud access exists on the phone.
-            execution_location: ExecutionLocation::Computer,
+            execution_location: selected.location,
             references: self.references.clone(),
             images: Vec::new(),
         };
+        let cloud = self.cloud.clone();
         let needs_profile = !self.default_known && !self.user_chose_runtime;
         self.is_sending = true;
         cx.notify();
@@ -577,6 +646,10 @@ impl ComposerModel {
                 if needs_profile {
                     request.runtime = services.composer.default_runtime().await?;
                 }
+                services
+                    .composer
+                    .check_location(request.execution_location, cloud.as_ref())
+                    .await?;
                 for photo in &photos {
                     let image = services
                         .composer
@@ -590,7 +663,11 @@ impl ComposerModel {
                 }
                 let runtime = request.runtime.clone();
                 let session = services.sessions.start_session(request).await?;
-                Ok((session, runtime))
+                Ok(StartedSession {
+                    id: session.id,
+                    runtime,
+                    location,
+                })
             }
             .await;
             this.update(cx, |this, cx| {
@@ -659,7 +736,13 @@ impl ComposerView {
         cx.observe(&model, |_, _, cx| cx.notify()).detach();
         if let Some(workspace) = workspace.upgrade() {
             let connection = workspace.read(cx).connection.clone();
-            cx.observe(&connection, |_, _, cx| cx.notify()).detach();
+            cx.observe(&connection, |this: &mut Self, connection, cx| {
+                if connection.read(cx).is_connected() {
+                    this.model.update(cx, |model, cx| model.reload_hosts(cx));
+                }
+                cx.notify();
+            })
+            .detach();
         }
         cx.subscribe_in(
             &model,
@@ -731,6 +814,87 @@ impl ComposerView {
         let target = self.model.read(cx).dictation_target();
         let dictation = self.dictation.read(cx);
         dictation.phase().target() == Some(target.as_ref()) && !dictation.live_text().is_empty()
+    }
+
+    fn location_chip(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let model = self.model.read(cx);
+        let rows = model.locations();
+        if rows.len() == 1 {
+            return None;
+        }
+        let current = model.selected_location(&rows);
+        let project = self
+            .workspace
+            .upgrade()?
+            .read(cx)
+            .project_name(&model.project_id);
+        let p = cx.palette().clone();
+        let chip = |id: &'static str, glyph: AnyElement, name: String| {
+            div()
+                .id(id)
+                .min_w_0()
+                .min_h(px(44.))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .h(px(34.))
+                        .max_w_full()
+                        .px(px(12.))
+                        .rounded(px(17.))
+                        .bg(p.muted)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.))
+                        .child(glyph)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_style(TextStyle::new(14.))
+                                .text_color(p.fg)
+                                .child(name),
+                        ),
+                )
+                .active(|s| s.opacity(0.6))
+        };
+        let location = chip(
+            "work-in",
+            super::pickers::location_icon(current.location, 16., p.t300),
+            current.name.clone(),
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            let view = LocationSheet::view(this.model.clone(), this.workspace.clone(), cx);
+            this.present(view, false, cx);
+        }));
+        Some(
+            div()
+                .mx(px(6.))
+                .flex()
+                .gap(px(8.))
+                .when_some(project, |row, project| {
+                    row.child(
+                        chip(
+                            "work-project",
+                            icon("folder", 16., p.t300).into_any_element(),
+                            project,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let view = super::launcher::ProjectSwitcher::view(
+                                this.workspace.clone(),
+                                this.model.read(cx).project_id.clone(),
+                                window,
+                                cx,
+                            );
+                            this.present(view, false, cx);
+                        })),
+                    )
+                })
+                .child(location)
+                .into_any_element(),
+        )
     }
 
     /// execution-options-controls.tsx `NewSessionExecutionControls`: the
@@ -1151,6 +1315,9 @@ impl Render for ComposerView {
             .px(px(10.))
             .pt(px(8.))
             .pb(px(8.))
+            .when(self.host.is_none(), |column| {
+                column.children(self.location_chip(cx))
+            })
             .when(shows_tray, |column| column.child(self.tray(cx)))
             .child(
                 div()
@@ -1388,6 +1555,93 @@ mod tests {
     use crate::services::Client;
     use gpui::TestAppContext;
     use mobile_link::client::testing::FakeDesk;
+
+    #[gpui::test]
+    fn the_launcher_sends_the_checked_location_and_ignores_disabled_rows(cx: &mut TestAppContext) {
+        use crate::services::flags::FeatureFlags;
+        use crate::services::ui_state::tests::{reply, router};
+        use crate::store::MemoryDefaults;
+        use mobile_link::client::testing::default_answer;
+        use serde_json::json;
+        use std::time::{Duration, Instant};
+
+        cx.executor().allow_parking();
+        cx.update(crate::theme::Theme::install_for_tests);
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = rt.enter();
+        let desk = FakeDesk::new();
+        const HOST: &str = "33333333-3333-4333-8333-333333333333";
+        desk.answer(|r| match router(r) {
+            Some(("GET", "/rpc/cloud/status")) => reply(r, 200, json!({"configured": true, "signed_in": true})),
+            Some(("GET", "/rpc/remote-hosts")) => reply(r, 200, json!([
+                {"id":HOST,"name":"dev-ubuntu","base_url":"dev","enabled":true,"status":"connected"},
+                {"id":"44444444-4444-4444-8444-444444444444","name":"build-box","base_url":"build","enabled":true,"status":"offline"}
+            ])),
+            Some(("POST", "/v1/sessions")) => reply(r, 200, json!({
+                "ok": true, "result": {"session": {
+                    "id": "11111111-1111-1111-1111-111111111111", "title": "Hello",
+                    "project": {"id": "22222222-2222-2222-2222-222222222222", "name": "Acme", "path": "/web-app"},
+                    "state": "idle", "status": "pending", "queue": [], "children": [],
+                    "created_at": "2026-12-04T00:00:00Z", "updated_at": "2026-12-04T00:00:00Z"
+                }}, "meta": {"runtime_id": null, "contract_rev": "x"}
+            })),
+            Some(("POST", path)) if path.ends_with("/messages") => reply(r, 200, json!({})),
+            _ => default_answer(r),
+        });
+        let link = desk.link(&desk.offer().device_token);
+        link.start();
+        let client = Client::new(link, rt.handle().clone());
+        let cloud = CloudAccess::new(
+            client.clone(),
+            FeatureFlags::new(Arc::new(MemoryDefaults::default())),
+        );
+        futures::executor::block_on(cloud.refresh());
+        let services = WorkspaceServices::new(client);
+        let model = cx.new(|cx| ComposerModel::new("p1".into(), false, services, cx));
+        model.update(cx, |m, cx| {
+            m.follow_cloud(cloud, cx);
+            m.pick_runtime(AgentKind("GEMINI".into()), cx);
+            m.pick_location(ExecutionLocation::Cloud, cx);
+            assert_eq!(m.location, ExecutionLocation::Computer);
+            m.pick_runtime(AgentKind::claude_code(), cx);
+            m.reload_hosts(cx);
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let settle = |cx: &mut TestAppContext| {
+            while model.read_with(cx, |m, _| m.hosts.len() != 2 || m.is_sending) {
+                assert!(Instant::now() < deadline);
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        settle(cx);
+        for target in [
+            ExecutionLocation::Cloud,
+            ExecutionLocation::RemoteHost(HOST.parse().unwrap()),
+        ] {
+            model.update(cx, |m, cx| {
+                m.pick_location(target, cx);
+                m.pick_location(m.locations()[3].location, cx);
+                assert_eq!(m.location, target);
+                m.input.update(cx, |i, cx| i.set_content("Hello", cx));
+                m.send(cx).detach();
+            });
+            settle(cx);
+            let sent = desk
+                .received("request")
+                .into_iter()
+                .rfind(|r| r.params["path"].as_str().unwrap().ends_with("/messages"))
+                .unwrap();
+            assert_eq!(
+                sent.params["body"]["execution_location"],
+                target.to_string()
+            );
+        }
+    }
 
     #[gpui::test]
     fn sends_the_late_profile_while_the_catalogue_is_still_pending(cx: &mut TestAppContext) {

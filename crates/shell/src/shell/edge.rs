@@ -83,6 +83,19 @@ impl ChroShell {
     pub fn close_edge_panel(&mut self, cx: &mut Context<Self>) {
         self.reset_edge_side_panel(cx);
         self.edge.dismiss_panel();
+        self.edge.help = false;
+        self.session_ui.title_editing = None;
+        self.conversation_views.deactivate_find_except(None);
+        self.session_icon_picker = None;
+        self.runtime_menu = None;
+        self.execution_menu = None;
+        self.composer_tools_menu = None;
+        self.conflict_menu = None;
+        self.references_popover = None;
+        self.close_conversation_context_menu(cx);
+        if let Some(tab) = self.session_cards.active_card {
+            self.composer_popovers.remove(&tab);
+        }
         self.session_cards.active_card = None;
         self.api.set_card_stats_scope("edge", None);
         cx.notify();
@@ -389,6 +402,114 @@ impl ChroShell {
         });
     }
 
+    fn edge_composing(&self, window: &Window, cx: &App) -> bool {
+        self.composers
+            .values()
+            .chain(self.session_ui.approval_other_inputs.values())
+            .chain(self.session_ui.title_edit_inputs.values())
+            .chain(self.composer_setting_search_inputs.values())
+            .any(|input| {
+                input.read(cx).focus_handle().is_focused(window) && input.read(cx).is_composing()
+            })
+            || self.conversation_views.composing_find_input(window, cx)
+    }
+
+    fn sample_edge_escape(
+        &mut self,
+        sample: model::Sample,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let eligible = !window.is_window_active()
+            && self.edge.can_show()
+            && (self.edge.talk.active()
+                || self.edge.customize.is_some()
+                || self.edge.more_open
+                || self.edge.help
+                || self.edge.panel != Panel::Closed
+                || self.edge.expanded);
+        if self.edge.escape.sample(sample.escape, eligible) && !self.edge_composing(window, cx) {
+            let event = KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("escape").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            self.handle_edge_escape(&event, window, cx);
+        }
+    }
+
+    fn handle_edge_escape(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let card = self.session_cards.active_card;
+        if self.dictation.flow.phase != crate::dictation_flow::Phase::Idle {
+            self.cancel_dictation(cx);
+        } else if self.edge.talk.active() {
+            self.edge_voice_cancel(cx);
+            self.edge.talk = model::Talk::Idle;
+            self.edge.delays.schedule_collapse(self.edge.now());
+        } else if let Some(menu) = self.edge.customize.take() {
+            self.edge.customize = menu.submenu.map(|_| model::Customize::default());
+        } else if self.edge.more_open {
+            self.edge.more_open = false;
+        } else if self.dismiss_conversation_modal(window, cx)
+            || self.close_conversation_context_menu(cx)
+        {
+            return;
+        } else if self.session_icon_picker.take().is_some()
+            || self.runtime_menu.take().is_some()
+            || self.execution_menu.take().is_some()
+            || self.composer_tools_menu.take().is_some()
+            || self.conflict_menu.take().is_some()
+            || self.references_popover.take().is_some()
+        {
+            if !self
+                .composers
+                .values()
+                .any(|input| input.read(cx).focus_handle().is_focused(window))
+            {
+                self.focus.focus(window, cx);
+            }
+        } else if card
+            .is_some_and(|tab| self.handle_composer_popover_key(tab, "escape", None, window, cx))
+        {
+            return;
+        } else if let Some(tab) = card.filter(|tab| self.conversation_views.find_open(*tab)) {
+            self.close_conversation_find(tab, window, cx);
+        } else if let Some(task) = self.session_ui.title_editing {
+            self.cancel_title_edit(task, window, cx);
+        } else if self.close_edge_side_panel(cx)
+            || self.native_text_input_focused(window, cx)
+            || self.fluid_text_input_focused(window, cx)
+        {
+            self.focus.focus(window, cx);
+        } else if let Some(surface) = self
+            .session_cards
+            .surfaces
+            .values_mut()
+            .find(|surface| Some(surface.tab.id) == card && surface.cover.is_some())
+        {
+            surface.cover = None;
+        } else if self.edge.help {
+            self.edge.help = false;
+        } else if card.is_some()
+            && (self.handle_question_approval_key(event, window, cx)
+                || self.handle_active_approval_key(event, window, cx))
+        {
+            return;
+        } else if self.edge.panel != Panel::Closed {
+            self.close_edge_panel(cx);
+        } else if self.edge.expanded {
+            self.edge.fold();
+        } else {
+            return;
+        }
+        cx.notify();
+    }
+
     /// Advances the edge to now: the latest input sample, its timers, its
     /// presence beside the main windows, and what it asks of the window
     /// system. Returns whether something still changes with time alone, so
@@ -467,6 +588,7 @@ impl ChroShell {
         let Some(sample) = self.edge.input else {
             return self.edge.has_timed_work();
         };
+        self.sample_edge_escape(sample, window, cx);
         if let Some(kind) = self
             .edge
             .chime
@@ -1420,29 +1542,29 @@ impl ChroShell {
                     cx.stop_propagation();
                 }),
             )
+            .capture_key_up(cx.listener(|shell, event: &gpui::KeyUpEvent, _, _| {
+                if event.keystroke.key.eq_ignore_ascii_case("escape") {
+                    shell.edge.escape.key_up();
+                }
+            }))
             .on_key_down(cx.listener(|shell, event: &KeyDownEvent, window, cx| {
-                if shell.handle_dictation_key(event, window, cx) {
+                let key = event.keystroke.key.as_str();
+                let composing = shell.edge_composing(window, cx);
+                if composing {
                     return;
                 }
-                let key = event.keystroke.key.as_str();
-                if key == "escape" && shell.close_edge_side_panel(cx) {
-                    shell.focus.focus(window, cx);
+                if key.eq_ignore_ascii_case("escape") {
+                    if !event.is_held && shell.edge.escape.key_down() && shell.edge.can_show() {
+                        shell.handle_edge_escape(event, window, cx);
+                    }
                     window.prevent_default();
                     cx.stop_propagation();
                     return;
                 }
+                if shell.handle_dictation_key(event, window, cx) {
+                    return;
+                }
                 if let Some(tab_id) = shell.session_cards.active_card {
-                    let composing = shell
-                        .composers
-                        .values()
-                        .chain(shell.session_ui.approval_other_inputs.values())
-                        .any(|input| {
-                            input.read(cx).focus_handle().is_focused(window)
-                                && input.read(cx).is_composing()
-                        });
-                    if composing {
-                        return;
-                    }
                     let covered = shell
                         .card_surface(tab_id)
                         .is_some_and(|surface| surface.cover.is_some());
@@ -1495,28 +1617,7 @@ impl ChroShell {
                         return;
                     }
                 }
-                if key == "escape" && shell.edge.customize.is_some() {
-                    // Escape steps out of a submenu first, then closes.
-                    shell.edge.customize = shell
-                        .edge
-                        .customize
-                        .and_then(|menu| menu.submenu)
-                        .map(|_| model::Customize::default());
-                    cx.notify();
-                    cx.stop_propagation();
-                } else if key == "escape" {
-                    if shell.edge.talk.active() {
-                        shell.edge_voice_cancel(cx);
-                        shell.edge.talk = model::Talk::Idle;
-                        shell.edge.delays.schedule_collapse(shell.edge.now());
-                    } else if shell.edge.help && !matches!(shell.edge.panel, Panel::List { .. }) {
-                        shell.edge.help = false;
-                    } else if shell.edge.panel != Panel::Closed {
-                        shell.close_edge_panel(cx);
-                    }
-                    cx.notify();
-                    cx.stop_propagation();
-                } else if shell.edge.customize.is_none()
+                if shell.edge.customize.is_none()
                     && !event.keystroke.modifiers.platform
                     && !event.keystroke.modifiers.control
                     && window.focused(cx).as_ref() == Some(&shell.focus)
@@ -3909,6 +4010,103 @@ mod driver_tests {
             button: false,
             escape: false,
         }
+    }
+
+    fn press(shell: &mut ChroShell, window: &mut Window, cx: &mut Context<ChroShell>) {
+        let mut input = sample((0., 0.));
+        shell.sample_edge_escape(input, window, cx);
+        input.escape = true;
+        shell.sample_edge_escape(input, window, cx);
+        shell.sample_edge_escape(input, window, cx);
+    }
+
+    #[gpui::test]
+    fn inactive_edge_escape_dismisses_one_layer_per_press(cx: &mut gpui::TestAppContext) {
+        use crate::shell::edge_side_panel::{SidePanelHistory, SidePanelTarget};
+        let (shell, mut cx) =
+            crate::shell::test_host::open_edge_window(Rc::new(ManualClock::new()), cx);
+        cx.deactivate_window();
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.edge.hidden = false;
+                shell.focus.focus(window, cx);
+                let task = TaskId::from_uuid(uuid::Uuid::from_u128(1));
+                shell.edge.open_panel(Panel::Session(task.to_string()));
+                shell.session_cards.side_panel.history = Some(SidePanelHistory::opened(
+                    None,
+                    task,
+                    SidePanelTarget::Changes {
+                        run: backend_protocol::RunId::from_uuid(uuid::Uuid::from_u128(2)),
+                        scope: server_contract::DiffScope::Session,
+                    },
+                ));
+                shell.begin_title_edit(task, window, cx);
+                press(shell, window, cx);
+                assert!(shell.session_ui.title_editing.is_none());
+                assert!(shell.session_ui.title_edit_inputs.contains_key(&task));
+                shell.edge.customize = Some(Default::default());
+                press(shell, window, cx);
+                assert!(shell.edge.customize.is_none());
+                assert!(shell.session_cards.side_panel.is_open());
+                assert!(!shell.edge.escape.key_down());
+                press(shell, window, cx);
+                assert!(!shell.session_cards.side_panel.is_open());
+                assert_ne!(shell.edge.panel, Panel::Closed);
+                press(shell, window, cx);
+                assert_eq!(shell.edge.panel, Panel::Closed);
+                assert!(shell.edge.expanded);
+                press(shell, window, cx);
+                assert!(!shell.edge.expanded);
+                shell.session_icon_picker = Some(task);
+                press(shell, window, cx);
+                assert_eq!(shell.session_icon_picker, Some(task));
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn edge_escape_closes_card_menus_and_list_help_first(cx: &mut gpui::TestAppContext) {
+        let (shell, mut cx) =
+            crate::shell::test_host::open_edge_window(Rc::new(ManualClock::new()), cx);
+        cx.deactivate_window();
+        cx.update(|window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.edge.hidden = false;
+                let project = backend_protocol::ProjectId::from_uuid(uuid::Uuid::from_u128(3));
+                shell.edge_new_session(Some(project.to_string()), cx);
+                let tab_id = shell.session_cards.active_card.unwrap();
+                shell.focus.focus(window, cx);
+                shell.runtime_menu = Some(RuntimeMenuState {
+                    tab_id,
+                    view: RuntimeMenuView::Root,
+                    active_index: 0,
+                    runtime: BaseCodingAgent::ClaudeCode,
+                });
+                press(shell, window, cx);
+                assert!(shell.runtime_menu.is_none());
+                shell.execution_menu = Some(ExecutionMenuState {
+                    tab_id,
+                    view: ExecutionMenuView::Project,
+                    active_index: 0,
+                });
+                press(shell, window, cx);
+                assert!(shell.execution_menu.is_none());
+                shell.open_conversation_find(tab_id, window, cx);
+                press(shell, window, cx);
+                assert!(!shell.conversation_views.find_open(tab_id));
+                let input = shell.composers[&tab_id].read(cx).focus_handle();
+                input.focus(window, cx);
+                press(shell, window, cx);
+                assert!(shell.focus.is_focused(window));
+                assert_eq!(shell.session_cards.active_card, Some(tab_id));
+                shell.close_edge_panel(cx);
+                shell.edge.open_panel(Panel::List { held: true });
+                shell.edge.help = true;
+                press(shell, window, cx);
+                assert!(!shell.edge.help);
+                assert_eq!(shell.edge.panel, Panel::List { held: true });
+            })
+        });
     }
 
     /// Lets `by` pass on the edge's clock and the window's timers.

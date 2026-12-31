@@ -438,22 +438,7 @@ impl ComposerReference {
     }
 }
 
-/// Where a new session runs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum ExecutionLocation {
-    #[default]
-    Computer,
-    Cloud,
-}
-
-impl ExecutionLocation {
-    pub fn wire(self) -> server_contract::ExecutionLocation {
-        match self {
-            Self::Computer => server_contract::ExecutionLocation::Computer,
-            Self::Cloud => server_contract::ExecutionLocation::Cloud,
-        }
-    }
-}
+pub use server_contract::ExecutionLocation;
 
 /// `POST /v1/sessions` and its first turn, as the launcher's composer builds them.
 #[derive(Clone, Debug, PartialEq)]
@@ -863,6 +848,14 @@ impl SessionsService {
             return Err(ApiError::new(
                 ErrorCode::InvalidRequest,
                 "A prompt is required.",
+            ));
+        }
+        if request.execution_location == ExecutionLocation::Cloud
+            && !request.runtime.agent.runs_in_cloud()
+        {
+            return Err(ApiError::new(
+                ErrorCode::InvalidRequest,
+                "This agent runs only on your Mac.",
             ));
         }
         let message = ComposedMessage {
@@ -1630,6 +1623,7 @@ mod tests {
             message["context_refs"],
             json!([{"kind": "file", "task_id": null, "target_task_id": null, "session_id": null, "target_session_id": null, "path": "src/a.rs", "branch": null, "mode": "link", "label": null, "metadata": null}])
         );
+        assert_eq!(message["execution_location"], "computer");
         let error = sessions
             .start_session(NewSessionRequest {
                 project_id: "p1".into(),

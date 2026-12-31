@@ -85,6 +85,12 @@ pub(crate) enum Phase {
     Cancelled,
 }
 
+impl Phase {
+    fn active(self) -> bool {
+        matches!(self, Self::Starting | Self::Waiting | Self::Verifying)
+    }
+}
+
 /// What the person needs to finish the sign-in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Prompt {
@@ -166,6 +172,23 @@ impl AgentSignIns {
             })
     }
 
+    pub(crate) fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Count live login terminals without launching a status command.
+    pub(crate) async fn active_count(&self) -> u32 {
+        let mut count = 0;
+        for agent in Agent::ALL {
+            if let Some(running) = self.running(agent) {
+                if running.lock().await.flow.phase.active() {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
     fn ensure_enabled(&self) -> Result<(), SignInError> {
         if self.enabled {
             Ok(())
@@ -186,9 +209,7 @@ impl AgentSignIns {
                 Some(running) => Some(running.lock().await.flow.clone()),
                 None => None,
             };
-            let in_progress = flow.as_ref().is_some_and(|f| {
-                matches!(f.phase, Phase::Starting | Phase::Waiting | Phase::Verifying)
-            });
+            let in_progress = flow.as_ref().is_some_and(|f| f.phase.active());
             // While a login runs the CLI's stored state is in flux; the flow
             // says how it is going.
             let signed_in = !in_progress && self.signed_in(agent).await;
@@ -225,10 +246,7 @@ impl AgentSignIns {
         self.ensure_enabled()?;
         if let Some(running) = self.running(agent) {
             let running = running.lock().await;
-            if matches!(
-                running.flow.phase,
-                Phase::Starting | Phase::Waiting | Phase::Verifying
-            ) {
+            if running.flow.phase.active() {
                 return Ok(running.flow.clone());
             }
         }
@@ -614,10 +632,12 @@ exit /b 0
         sign_ins.start(Agent::Claude).await.unwrap();
         let waiting = until(&sign_ins, Agent::Claude, Phase::Waiting).await;
         assert!(waiting.prompt.unwrap().needs_code);
+        assert_eq!(sign_ins.active_count().await, 1);
 
         let verifying = sign_ins.submit_code(Agent::Claude, " good ").await.unwrap();
         assert_eq!(verifying.phase, Phase::Verifying);
         until(&sign_ins, Agent::Claude, Phase::SignedIn).await;
+        assert_eq!(sign_ins.active_count().await, 0);
         assert!(sign_ins.status().await.unwrap()[0].signed_in);
     }
 

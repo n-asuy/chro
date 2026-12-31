@@ -14,10 +14,11 @@ use crate::{ApiError, AppState};
 
 pub(super) fn router() -> Router<AppState> {
     Router::new()
-        .route("/agent-sign-in", get(status))
         .route("/agent-sign-in/:agent/start", post(start))
         .route("/agent-sign-in/:agent/code", post(code))
         .route("/agent-sign-in/:agent/cancel", post(cancel))
+        .route_layer(axum::middleware::from_fn(super::cloud::desktop_only))
+        .route("/agent-sign-in", get(status))
 }
 
 fn agent(name: &str) -> Result<Agent, ApiError> {

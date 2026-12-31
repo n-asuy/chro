@@ -150,11 +150,22 @@ pub async fn restore(repo: &Path, state: &str) -> Result<()> {
     } else {
         git(repo, &["read-tree", "--empty"]).await?;
     }
+    // Materialize cloud blobs without host-specific LF expansion. Keep
+    // normal clean filters on capture and honor explicit eol attributes.
     // LFS content comes from objects already here (see `lfs::smudge`), never
     // from a download that could fail the whole restore.
     git_env(
         repo,
-        &["read-tree", "-u", "--reset", &target.work_tree],
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "core.eol=lf",
+            "read-tree",
+            "-u",
+            "--reset",
+            &target.work_tree,
+        ],
         &[("GIT_LFS_SKIP_SMUDGE", "1")],
     )
     .await?;

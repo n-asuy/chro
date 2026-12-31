@@ -179,7 +179,10 @@ impl Antigravity {
 
     /// The session settings of a run: the asking mode, then the model when
     /// one is chosen. A model the account does not offer fails the run with
-    /// the ones it does, rather than running another.
+    /// the ones it does, rather than running another. A session opened
+    /// without a model list means the server could not fetch the account's
+    /// models, where it rejects every id as unknown: the run fails as a
+    /// retryable service error instead.
     fn configure(&self) -> Configure {
         let model = self.model.clone();
         Box::new(move |opened: &Value| {
@@ -189,7 +192,12 @@ impl Antigravity {
             )];
             if let Some(model) = model {
                 let offered = offered_models(opened);
-                if !offered.is_empty() && !offered.contains(&model.as_str()) {
+                if offered.is_empty() {
+                    return Err(AcpError::api(format!(
+                        "Antigravity could not load its models, so `{model}` cannot be selected. It could not reach Google; check the network connection and send again."
+                    )));
+                }
+                if !offered.contains(&model.as_str()) {
                     return Err(AcpError::other(format!(
                         "Antigravity does not offer the model `{model}`. Choose one of: {}.",
                         offered.join(", ")
@@ -407,6 +415,25 @@ mod tests {
             error.message
         );
         assert!(error.message.contains("gemini-3.8-flash-low"));
+    }
+
+    #[test]
+    fn a_chosen_model_fails_as_retryable_when_no_models_are_offered() {
+        let agent = Antigravity {
+            model: Some("gemini-4-carbon-high".into()),
+            ..Antigravity::default()
+        };
+        // Recorded from `agy acp` 1.6.1 with Google unreachable: the opened
+        // session has no `models`, and `session/set_model` answers
+        // "Unknown model ID" for every id.
+        let error = settings(&agent, json!({ "sessionId": "s" })).unwrap_err();
+        assert_eq!(error.kind, NormalizedEntryError::ApiError);
+        assert!(
+            error.message.contains("`gemini-4-carbon-high`"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.contains("could not load its models"));
     }
 
     #[test]

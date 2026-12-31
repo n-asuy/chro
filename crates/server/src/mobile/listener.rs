@@ -1,10 +1,14 @@
 //! The phone listener: a WebSocket port separate from the app's HTTP port.
 //!
 //! It answers any path and reads no headers; devices authenticate inside the
-//! encrypted handshake. It listens on loopback until a phone pairs over the
+//! encrypted handshake. It serves only loopback until a phone pairs over the
 //! network (or one already has), then opens the same port on all interfaces.
 //! On macOS and Linux the network socket is reserved but not listening until
-//! promotion; the original loopback listener stays open throughout. Limits:
+//! promotion; the original loopback listener stays open throughout.
+//! Windows holds one exclusive wildcard listener. TCP can connect before
+//! promotion, but only loopback connections reach the WebSocket handshake.
+//!
+//! Limits:
 //!
 //! | limit | value | on breach |
 //! |---|---|---|
@@ -113,6 +117,12 @@ pub(crate) enum BindScope {
     Network,
 }
 
+#[cfg(any(windows, test))]
+fn allows_connection(scope: BindScope, peer: SocketAddr, local: Option<SocketAddr>) -> bool {
+    scope == BindScope::Network
+        || (peer.ip().is_loopback() && local.is_some_and(|addr| addr.ip() == Ipv4Addr::LOCALHOST))
+}
+
 enum Control {
     Expose(oneshot::Sender<std::io::Result<()>>),
 }
@@ -133,7 +143,7 @@ impl ListenerHandle {
         *self.scope.lock().unwrap()
     }
 
-    /// Rebind the same port on all interfaces. Idempotent. Connections
+    /// Serve the same port on all interfaces. Idempotent. Connections
     /// already open stay open.
     pub(crate) async fn expose(&self) -> std::io::Result<()> {
         if self.scope() == BindScope::Network {
@@ -217,17 +227,17 @@ pub(crate) fn remember_port(data_dir: &Path, port: u16) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-/// A loopback listener and, on macOS and Linux, its non-listening network
+/// The primary listener and, on macOS and Linux, its non-listening network
 /// reservation.
 #[derive(Debug)]
 pub(crate) struct BoundListener {
-    loopback: TcpListener,
+    primary: TcpListener,
     network_reservation: Option<TcpSocket>,
 }
 
 impl BoundListener {
     fn local_addr(&self) -> std::io::Result<SocketAddr> {
-        self.loopback.local_addr()
+        self.primary.local_addr()
     }
 }
 
@@ -243,7 +253,7 @@ async fn bind_port(port: u16) -> std::io::Result<BoundListener> {
     let loopback = shared_port_socket()?;
     loopback.bind((Ipv4Addr::LOCALHOST, port).into())?;
     Ok(BoundListener {
-        loopback: loopback.listen(1024)?,
+        primary: loopback.listen(1024)?,
         network_reservation: Some(reservation),
     })
 }
@@ -262,15 +272,50 @@ fn shared_port_socket() -> std::io::Result<TcpSocket> {
     Ok(socket)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+// A specific bind does not reserve the wildcard on Windows. An exclusive
+// wildcard bind covers both addresses without a close/rebind race.
+#[cfg(windows)]
 async fn bind_port(port: u16) -> std::io::Result<BoundListener> {
+    use std::os::windows::io::AsRawSocket;
+
+    #[link(name = "Ws2_32")]
+    unsafe extern "system" {
+        fn setsockopt(s: usize, level: i32, opt: i32, value: *const u8, len: i32) -> i32;
+        fn WSAGetLastError() -> i32;
+    }
+    const SOL_SOCKET: i32 = 0xffff;
+    const SO_EXCLUSIVEADDRUSE: i32 = -5;
+    let socket = TcpSocket::new_v4()?;
+    let enabled = 1_i32.to_ne_bytes();
+    // SAFETY: the socket and the four-byte BOOL live through the synchronous call.
+    unsafe {
+        if setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            enabled.as_ptr(),
+            enabled.len() as i32,
+        ) != 0
+        {
+            return Err(std::io::Error::from_raw_os_error(WSAGetLastError()));
+        }
+    }
+    socket.bind((Ipv4Addr::UNSPECIFIED, port).into())?;
     Ok(BoundListener {
-        loopback: TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?,
+        primary: socket.listen(1024)?,
         network_reservation: None,
     })
 }
 
-/// Bind the first free port of `plan` on loopback.
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+async fn bind_port(port: u16) -> std::io::Result<BoundListener> {
+    Ok(BoundListener {
+        primary: TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?,
+        network_reservation: None,
+    })
+}
+
+/// Bind the first free port of `plan` for loopback service.
 pub(crate) async fn bind_loopback(plan: &[u16]) -> std::io::Result<BoundListener> {
     let mut last_error = None;
     for port in plan {
@@ -289,7 +334,7 @@ pub(crate) fn spawn(hub: Arc<MobileHub>, bound: BoundListener) -> std::io::Resul
     let (control, control_rx) = mpsc::channel(4);
     tokio::spawn(accept_loop(
         Arc::downgrade(&hub),
-        bound.loopback,
+        bound.primary,
         bound.network_reservation,
         port,
         Arc::clone(&scope),
@@ -328,6 +373,10 @@ async fn accept_loop(
                 let Some(hub) = hub.upgrade() else { return };
                 match accepted {
                     Ok((stream, peer)) => {
+                        #[cfg(windows)]
+                        if !allows_connection(*scope.lock().unwrap(), peer, stream.local_addr().ok()) {
+                            continue;
+                        }
                         // Over the TCP cap the stream is dropped, closing it.
                         if let Some(slot) = hub.table().try_tcp() {
                             tokio::spawn(async move {
@@ -347,6 +396,11 @@ async fn accept_loop(
                     // Several callers may have queued this before the first
                     // promotion completed. Do not rebind an exposed listener.
                     if *scope.lock().unwrap() == BindScope::Network {
+                        let _ = reply.send(Ok(()));
+                        continue;
+                    }
+                    if cfg!(windows) {
+                        *scope.lock().unwrap() = BindScope::Network;
                         let _ = reply.send(Ok(()));
                         continue;
                     }
@@ -842,12 +896,33 @@ mod tests {
         assert_eq!(PortChoice::Planned.plan(dir.path()), port_plan(dir.path()));
     }
 
+    #[test]
+    fn wildcard_listener_checks_both_endpoints_before_promotion() {
+        let local = SocketAddr::from((Ipv4Addr::LOCALHOST, 6770));
+        let lan = SocketAddr::from(([192, 168, 1, 23], 6770));
+        assert!(allows_connection(BindScope::Loopback, local, Some(local)));
+        assert!(!allows_connection(BindScope::Loopback, local, Some(lan)));
+        assert!(!allows_connection(BindScope::Loopback, lan, Some(local)));
+        assert!(!allows_connection(BindScope::Loopback, local, None));
+        assert!(allows_connection(BindScope::Network, lan, Some(lan)));
+    }
+
     #[tokio::test]
     async fn binding_skips_taken_ports() {
         let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let taken_port = taken.local_addr().unwrap().port();
         let listener = bind_loopback(&[taken_port, 0]).await.unwrap();
         assert_ne!(listener.local_addr().unwrap().port(), taken_port);
-        assert!(listener.local_addr().unwrap().ip().is_loopback());
+        let addr = listener.local_addr().unwrap();
+        if cfg!(windows) {
+            assert!(addr.ip().is_unspecified());
+            for ip in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+                let competitor = TcpSocket::new_v4().unwrap();
+                competitor.set_reuseaddr(true).unwrap();
+                assert!(competitor.bind((ip, addr.port()).into()).is_err());
+            }
+        } else {
+            assert!(addr.ip().is_loopback());
+        }
     }
 }

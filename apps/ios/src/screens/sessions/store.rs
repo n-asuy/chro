@@ -615,7 +615,13 @@ impl Workspace {
         let scratch = self.is_scratch(project_id);
         let services = self.services.clone();
         let project = project_id.to_owned();
-        let model = cx.new(|cx| ComposerModel::new(project, scratch, services, cx));
+        let model = cx.new(|cx| {
+            let mut model = ComposerModel::new(project, scratch, services, cx);
+            if let Some(system) = &self.system {
+                model.follow_cloud(system.cloud.clone(), cx);
+            }
+            model
+        });
         self.drafts.insert(project_id.to_owned(), model.clone());
         model
     }
