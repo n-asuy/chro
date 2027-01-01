@@ -150,6 +150,15 @@ impl TextArea {
         self.focus_handle.clone()
     }
 
+    fn focus_for_editing(&self, window: &mut Window, cx: &mut Context<Self>) {
+        edit_menu::ensure_text_input_responder(window);
+        window.focus(&self.focus_handle, cx);
+        if self.focus_handle.is_focused(window) {
+            edit_menu::set_focused_input(cx.entity_id(), false);
+            window.request_virtual_keyboard();
+        }
+    }
+
     /// Focuses the field, opens the virtual keyboard, and presents the native
     /// iOS edit menu (`Cut` / `Copy` / `Paste` / `Select All`) over the caret
     /// or current selection.
@@ -157,8 +166,7 @@ impl TextArea {
         if !self.enabled {
             return;
         }
-        window.focus(&self.focus_handle, cx);
-        window.request_virtual_keyboard();
+        self.focus_for_editing(window, cx);
         let target = self.menu_target_bounds();
         let range = self.sanitize_range(self.selected_range.clone());
         let spec = EditMenuSpec {
@@ -406,8 +414,7 @@ impl TextArea {
         let old_selection = self.sanitize_range(self.selected_range.clone());
         let old_cursor = self.clamp_boundary(self.cursor());
 
-        window.focus(&self.focus_handle, cx);
-        window.request_virtual_keyboard();
+        self.focus_for_editing(window, cx);
         let at = self.index_for_point(event.position);
         let tapped_active_selection = !old_selection.is_empty() && old_selection.contains(&at);
         let tapped_focused_caret = was_focused
@@ -994,6 +1001,12 @@ impl Element for TextAreaElement {
             window.notify_text_input_changed(&focus);
         }
         if enabled {
+            edit_menu::ensure_text_input_responder(window);
+            if focus.is_focused(window) {
+                edit_menu::set_focused_input(self.area.entity_id(), false);
+            } else {
+                edit_menu::clear_focused_input(self.area.entity_id());
+            }
             window.handle_input(
                 &focus,
                 ElementInputHandler::new(bounds, self.area.clone()),
@@ -1093,6 +1106,21 @@ impl Focusable for TextArea {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn keyboard_paste_replaces_selection_and_preserves_lines(cx: &mut TestAppContext) {
+        cx.update(crate::theme::Theme::install_for_tests);
+        let (host, cx) = cx.add_window_view(|_, cx| TextAreaHost(TextArea::build(cx)));
+        let area = host.read_with(cx, |host, _| host.0.clone());
+        area.update_in(cx, |area, window, cx| {
+            area.set_content("前😀後", cx);
+            area.set_selected_text_range(1..3, window, cx);
+            for text in ["https://x.com/example", "\n次の行\r\n"] {
+                area.replace_text_in_range(None, edit_menu::paste_for_insertion(text), window, cx);
+            }
+            assert_eq!(area.content(), "前https://x.com/example\n次の行\r\n後");
+        });
+    }
 
     #[gpui::test]
     fn typing_composing_and_deleting_edit_the_text(cx: &mut TestAppContext) {

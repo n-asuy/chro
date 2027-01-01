@@ -322,3 +322,34 @@ fn the_sheet_continues_the_flow_and_closes_when_the_question_is_gone(cx: &mut Te
     follow(&waiting, &[], cx);
     desk.client.link().stop();
 }
+
+#[gpui::test]
+fn the_title_and_its_menu_share_one_line(cx: &mut TestAppContext) {
+    let desk = Desk::new(Vec::new());
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        Theme::install_for_tests(cx);
+        fluid_ui::init(fluid_ui::Appearance::Light, true, cx);
+    });
+    let client = desk.client.clone();
+    let (_inbox, cx) = cx.add_window_view(move |_, cx| {
+        let shell = Shell {
+            sheets: cx.new(|_| Sheets::new(None)),
+            toasts: cx.new(|_| Toasts::default()),
+        };
+        let workspace = cx.new(|cx| Workspace::new(client.clone(), shell, cx));
+        InboxScreen::new(workspace, client, cx)
+    });
+    cx.simulate_resize(gpui::size(gpui::px(402.), gpui::px(874.)));
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+
+    let header = cx.debug_bounds("tab-header").expect("the header");
+    let title = cx.debug_bounds("tab-title").expect("its title");
+    let menu = cx.debug_bounds("inbox-menu").expect("its menu");
+    assert_eq!(header.top(), gpui::px(0.));
+    assert_eq!(header.size.height, gpui::px(crate::ui::TAB_HEADER_HEIGHT));
+    assert_eq!(title.left(), gpui::px(20.));
+    assert_eq!(menu.right(), gpui::px(402. - 6.));
+    assert!(f32::from(title.center().y - menu.center().y).abs() <= 1.);
+}

@@ -227,6 +227,21 @@ impl Workspace {
         self.preferences.nest_delegations = true;
     }
 
+    /// General projects for the Chats section, each with `archived` sessions counted.
+    #[cfg(test)]
+    pub(crate) fn install_chats_fixture(&mut self, generals: &[(&str, usize)]) {
+        for (id, archived) in generals {
+            self.projects.scratch_project_ids.insert((*id).to_owned());
+            Arc::make_mut(&mut self.sessions.counts).insert(
+                (*id).to_owned(),
+                SessionCounts {
+                    live: 0,
+                    archived: *archived,
+                },
+            );
+        }
+    }
+
     fn receive_sessions(&mut self, snapshot: SessionsSnapshot, cx: &mut Context<Self>) {
         // The host's counts changed: archived sessions it counted out are not subtracted again.
         for (project_id, waiting) in self.still_counted.iter_mut() {
@@ -438,6 +453,18 @@ impl Workspace {
             .map_or(0, |c| c.archived);
         let under_delete = self.still_counted.get(project_id).map_or(0, Vec::len);
         counted.saturating_sub(under_delete) > 0
+    }
+
+    /// The General projects holding the Chats section's sessions.
+    pub fn scratch_project_ids(&self) -> Vec<String> {
+        self.projects.scratch_project_ids()
+    }
+
+    pub fn has_archived_chats(&self) -> bool {
+        self.projects
+            .scratch_project_ids
+            .iter()
+            .any(|id| self.has_archived(id))
     }
 
     pub fn project(&self, id: &str) -> Option<&ProjectSummary> {

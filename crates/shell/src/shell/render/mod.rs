@@ -1342,12 +1342,7 @@ impl ChroShell {
         }
     }
 
-    pub(super) fn archive_popover(
-        &self,
-        _project_id: backend_protocol::ProjectId,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn archive_popover(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(list) = &self.archive_list else {
             return div().into_any_element();
         };
@@ -1429,6 +1424,8 @@ impl ChroShell {
 
         div()
             .id("archive-popover-backdrop")
+            // A dismissing click must not also reopen the archive underneath.
+            .occlude()
             .absolute()
             .inset_0()
             .on_click(cx.surface_listener(|shell, _event, window, cx| {
@@ -1659,6 +1656,7 @@ impl ChroShell {
         };
         div()
             .id((id, button.index))
+            .debug_selector(move || format!("{id}-{}", button.index))
             .group(group)
             .size(px(12.0))
             .flex_none()
@@ -4948,6 +4946,19 @@ impl ChroShell {
                 )
             })
             .document_child(div().flex_1())
+            .when(section == SidebarSection::Chats, |header| {
+                header.document_child(sidebar_header_action(
+                    "sidebar-chats-archive",
+                    "archive",
+                    self.chats_archive_open(),
+                    cx.surface_listener(|shell, event: &ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        shell.open_chats_archive_popover(event.position().y, window, cx);
+                    }),
+                    self.text(T::Archive),
+                    cx,
+                ))
+            })
             .when(list_controls, |header| {
                 header
                     .document_child(sidebar_header_action(
@@ -5099,7 +5110,9 @@ impl ChroShell {
                                         if crate::workspace_shell::header_activates(event) {
                                             cx.stop_propagation();
                                             shell.open_archive_popover(
-                                                archive_project_id,
+                                                archive_list::ArchiveScope::Project(
+                                                    archive_project_id,
+                                                ),
                                                 event.position().y,
                                                 window,
                                                 cx,
@@ -8030,6 +8043,7 @@ fn sidebar_header_action(
     let group = SharedString::from(format!("{id}-group"));
     div()
         .id(id)
+        .debug_selector(|| id.into())
         .group(group.clone())
         .flex_none()
         .size(px(24.0))

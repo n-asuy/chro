@@ -182,6 +182,11 @@ impl ProjectsState {
     pub fn is_scratch(&self, project_id: &str) -> bool {
         self.scratch_project_ids.contains(project_id)
     }
+
+    /// The General projects' ids, sorted: the current one and any left by an older data path.
+    pub fn scratch_project_ids(&self) -> Vec<String> {
+        self.scratch_project_ids.iter().cloned().collect()
+    }
 }
 
 fn array(value: Option<&Value>) -> Vec<&Map<String, Value>> {

@@ -67,6 +67,7 @@ pub mod text {
     pub const ROW_SUBLINE: TextStyle = TextStyle::new(13.5);
     pub const ROW_TRAILING: TextStyle = TextStyle::new(15.);
     pub const NAV_TITLE: TextStyle = TextStyle::new(15.).weight(500.);
+    pub const TAB_TITLE: TextStyle = TextStyle::new(22.).weight(700.);
     pub const STEP_TITLE: TextStyle = TextStyle::new(22.).weight(600.);
     pub const STEP_BODY: TextStyle = TextStyle::new(14.).line_height(1.625);
     pub const BIG_BUTTON: TextStyle = TextStyle::new(16.).weight(500.);
@@ -265,6 +266,51 @@ pub fn nav_bar(
                 .child(div().flex_1())
                 .when_some(trailing, |bar, trailing| bar.child(trailing)),
         )
+}
+
+/// The height of a root tab's header.
+pub const TAB_HEADER_HEIGHT: f32 = 48.;
+
+/// A root tab's one-line header: its title at the leading edge and `trailing`
+/// controls on the same line, 6pt from the trailing edge. Screens pushed over
+/// a tab use [`nav_bar`] instead.
+pub fn tab_header(
+    title: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    cx: &App,
+) -> gpui::Div {
+    div()
+        .debug_selector(|| "tab-header".into())
+        .w_full()
+        .h(px(TAB_HEADER_HEIGHT))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .pl(px(20.))
+        .pr(px(6.))
+        .child(
+            div()
+                .debug_selector(|| "tab-title".into())
+                .flex_1()
+                .min_w_0()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_style(text::TAB_TITLE)
+                .text_color(cx.palette().fg)
+                .child(title.into()),
+        )
+        .when_some(trailing, |bar, trailing| {
+            bar.child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .child(trailing),
+            )
+        })
 }
 
 /// A step screen's title and message.

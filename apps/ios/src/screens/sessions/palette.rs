@@ -1,6 +1,9 @@
 //! Search across live sessions, open projects and files in one checkout.
 use super::search::{self, action, highlighted, line, marked, Attention, Hit, Row, Scope};
-use super::sheets::ArchiveSheet;
+use super::sheets::{
+    filter_field, filter_matches, filter_needle, list_max_height, project_filter_input,
+    project_matches, ArchiveSheet, PROJECT_FILTER_FROM,
+};
 use super::store::{self, Workspace};
 use crate::services::files::{file_name, parent, search_input, FileSearchResults, FileSearchSort};
 use crate::services::projects::ProjectSummary;
@@ -12,7 +15,7 @@ use crate::ui::menu::{self, MenuChoice, NATURAL_LINE_HEIGHT};
 use crate::ui::search_field::bare_input;
 use crate::ui::segmented::{segmented, Segment};
 use crate::ui::text_input::TextInput;
-use crate::ui::{icon, nav_bar, sheet_header, sheet_menu};
+use crate::ui::{icon, sheet_header, sheet_menu, tab_header};
 use gpui::{
     div, prelude::*, px, AnyElement, AnyView, App, Context, Entity, ScrollHandle, Task, WeakEntity,
     Window,
@@ -171,15 +174,33 @@ impl SearchScreen {
         }
     }
 
+    /// The project whose files are searched. Files keeps the project picked
+    /// in it; All searches the files of the project its sessions are
+    /// filtered to. Either falls back to the most recent open project.
     fn file_target(&self, w: &Workspace) -> Option<String> {
-        self.scope
-            .files()
-            .then(|| {
-                self.project
-                    .clone()
-                    .or_else(|| default_project(w).map(|p| p.id.clone()))
-            })
-            .flatten()
+        let open = |id: &String| projects(w).any(|p| p.id == *id);
+        let chosen = match self.scope {
+            Scope::Files => self
+                .file_project
+                .clone()
+                .filter(open)
+                .or_else(|| self.project.clone()),
+            Scope::All => self.project.clone(),
+            Scope::Sessions | Scope::Needs => return None,
+        };
+        chosen.or_else(|| default_project(w).map(|p| p.id.clone()))
+    }
+
+    /// The project picker's choice: the searched files' project in Files,
+    /// the sessions' project filter everywhere else.
+    fn pick_project(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if self.scope == Scope::Files {
+            self.file_project = id;
+        } else {
+            self.project = id;
+        }
+        self.refresh(cx);
+        cx.notify();
     }
 
     fn save(&self, cx: &App) {
@@ -276,11 +297,18 @@ impl SearchScreen {
             return;
         };
         let sheets = w.read(cx).shell.sheets.clone();
+        let input = project_filter_input(cx);
         let view = ProjectPicker {
             screen: cx.weak_entity(),
             workspace: self.workspace.clone(),
+            input: input.clone(),
         };
-        let view = cx.new(|_| view).into();
+        let view = cx
+            .new(|cx| {
+                cx.observe(&input, |_, _, cx| cx.notify()).detach();
+                view
+            })
+            .into();
         sheets.update(cx, |s, cx| s.present(view, false, cx));
     }
 
@@ -868,7 +896,7 @@ impl Render for SearchScreen {
             .flex()
             .flex_col()
             .bg(cx.palette().bg)
-            .child(nav_bar("Search", None, None, cx))
+            .child(tab_header("Search", None, cx))
             .child(search::field(&self.input, false, window, cx))
             .child(self.filters(w, label, cx))
             .child(
@@ -889,13 +917,16 @@ impl Render for SearchScreen {
     }
 }
 
+/// The search's project: all projects first (outside Files), then the open
+/// projects, filtered and scrolling under the fixed header.
 struct ProjectPicker {
     screen: WeakEntity<SearchScreen>,
     workspace: WeakEntity<Workspace>,
+    input: Entity<TextInput>,
 }
 
 impl Render for ProjectPicker {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (Some(screen), Some(w)) = (self.screen.upgrade(), self.workspace.upgrade()) else {
             return div();
         };
@@ -903,14 +934,28 @@ impl Render for ProjectPicker {
         let sheets = w.shell.sheets.clone();
         let files = screen.read(cx).scope == Scope::Files;
         let selected = if files {
-            &screen.read(cx).file_project
+            screen.read(cx).file_project.clone()
         } else {
-            &screen.read(cx).project
+            screen.read(cx).project.clone()
         };
-        let options = (!files)
-            .then_some((None, "All projects"))
+        let open: Vec<&ProjectSummary> = projects(w).collect();
+        let filtered = open.len() >= PROJECT_FILTER_FROM;
+        let needle = if filtered {
+            filter_needle(&self.input, cx)
+        } else {
+            String::new()
+        };
+        let matching: Vec<&ProjectSummary> = open
             .into_iter()
-            .chain(projects(w).map(|p| (Some(p.id.clone()), p.name.as_str())));
+            .filter(|p| project_matches(p, &needle))
+            .collect();
+        let all =
+            (!files && filter_matches("All projects", &needle)).then_some((None, "All projects"));
+        let options = all.into_iter().chain(
+            matching
+                .iter()
+                .map(|p| (Some(p.id.clone()), p.name.as_str())),
+        );
         let mut rows = Vec::new();
         for (i, (id, name)) in options.enumerate() {
             let screen = self.screen.clone();
@@ -918,21 +963,21 @@ impl Render for ProjectPicker {
             rows.push(
                 MenuChoice::new(("project-option", i), name.to_owned())
                     .icon("folder")
-                    .checked(*selected == id)
+                    .checked(selected == id)
                     .on_click(move |_, _, cx| {
                         sheets.update(cx, |s, cx| s.dismiss(cx));
                         screen
-                            .update(cx, |this, cx| {
-                                this.project = id.clone();
-                                this.refresh(cx);
-                                cx.notify();
-                            })
+                            .update(cx, |this, cx| this.pick_project(id.clone(), cx))
                             .ok();
                     })
                     .into_any_element(),
             );
         }
+        if matching.is_empty() && !needle.is_empty() {
+            rows.push(menu::hint("No matching projects", cx).into_any_element());
+        }
         div()
+            .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
             .flex()
             .flex_col()
             .child(sheet_header(
@@ -940,12 +985,51 @@ impl Render for ProjectPicker {
                 move |_, _, cx| sheets.update(cx, |s, cx| s.dismiss(cx)),
                 cx,
             ))
+            .when(filtered, |sheet| sheet.child(filter_field(&self.input, cx)))
             .child(
                 div()
                     .id("project-options")
-                    .max_h(px(420.))
+                    .max_h(list_max_height(window, usize::from(filtered)))
                     .overflow_y_scroll()
                     .child(sheet_menu(rows)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::screens::sessions::sheets::tests::{open, project};
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn a_project_picked_in_files_searches_its_files_and_leaves_the_session_filter(
+        cx: &mut TestAppContext,
+    ) {
+        let (host, cx, _runtime) = open(cx, vec![project("app"), project("web"), project("docs")]);
+        let screen = host.update_in(cx, |host, window, cx| {
+            SearchScreen::view(host.workspace.downgrade(), window, cx)
+                .downcast::<SearchScreen>()
+                .unwrap()
+        });
+        screen.update(cx, |screen, cx| {
+            screen.scope = Scope::Files;
+            screen.refresh(cx);
+            assert_eq!(screen.file_project.as_deref(), Some("app"), "the default");
+
+            screen.pick_project(Some("web".into()), cx);
+            assert_eq!(screen.file_project.as_deref(), Some("web"));
+            assert_eq!(screen.project, None, "sessions stay unfiltered");
+
+            screen.scope = Scope::Sessions;
+            screen.refresh(cx);
+            assert_eq!(screen.project, None);
+            assert_eq!(screen.file_project, None);
+
+            screen.scope = Scope::All;
+            screen.pick_project(Some("docs".into()), cx);
+            assert_eq!(screen.project.as_deref(), Some("docs"));
+            assert_eq!(screen.file_project.as_deref(), Some("docs"));
+        });
     }
 }

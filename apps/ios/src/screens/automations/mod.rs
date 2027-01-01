@@ -7,7 +7,7 @@ use crate::screens::sessions::store::Workspace;
 use crate::shell::tabs::covered_bottom;
 use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
 use crate::ui::agent_logo::agent_logo;
-use crate::ui::{glyphs, icon, icon_button, nav_bar};
+use crate::ui::{glyphs, icon, icon_button, tab_header};
 use chrono::{DateTime, Local, Utc};
 use gpui::{div, prelude::*, px, AnyElement, Context, ElementId, Entity, IntoElement, Window};
 use server_contract::{Automation, AutomationOutcome, AutomationSchedule, TaskId};
@@ -388,7 +388,7 @@ impl Render for AutomationsScreen {
             .flex()
             .flex_col()
             .bg(p.bg)
-            .child(nav_bar("Automations", None, Some(trailing), cx))
+            .child(tab_header("Automations", Some(trailing), cx))
             .child(body)
     }
 }

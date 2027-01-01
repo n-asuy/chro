@@ -369,6 +369,23 @@ impl Drop for FeedTask {
     }
 }
 
+/// The projects a lookup covers.
+#[derive(Clone, Copy, Debug)]
+pub enum ProjectScope<'a> {
+    Every,
+    /// Only these; none covers nothing.
+    Only(&'a [String]),
+}
+
+impl ProjectScope<'_> {
+    fn covers(self, project_id: &str) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Only(ids) => ids.iter().any(|id| id == project_id),
+        }
+    }
+}
+
 /// A session in a project's Archive sheet.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArchivedSession {
@@ -638,7 +655,7 @@ impl SessionsService {
         &self,
         query: &str,
         archived: bool,
-        project: Option<&str>,
+        scope: ProjectScope<'_>,
     ) -> Result<Vec<TaskRow>, ApiError> {
         let pattern = search_pattern(query);
         let agent = self.profile_agent();
@@ -649,7 +666,7 @@ impl SessionsService {
             .into_iter()
             .filter(|row| {
                 row.is_archived() == archived
-                    && project.is_none_or(|id| row.project_id == id)
+                    && scope.covers(&row.project_id)
                     && (query.trim().is_empty()
                         || pattern.as_ref().is_some_and(|needle| {
                             let name = names.get(&row.project_id).copied().unwrap_or_default();
@@ -670,7 +687,7 @@ impl SessionsService {
         let agent = self.profile_agent();
         if !self.windowed() {
             return Ok(self
-                .local_matches(needle, false, None)
+                .local_matches(needle, false, ProjectScope::Every)
                 .await?
                 .iter()
                 .map(|r| r.summary(&agent))
@@ -712,13 +729,17 @@ impl SessionsService {
         self.detached().hold(session_ids).await
     }
 
-    /// A page of the archive, optionally scoped to a project, newest first.
+    /// A page of the archive of the projects in `scope`, newest first.
     pub async fn archived(
         &self,
-        project_id: Option<&str>,
+        scope: ProjectScope<'_>,
         query: &str,
         offset: usize,
     ) -> Result<ArchivedPage, ApiError> {
+        // No project to ask about: an unscoped request would list every project's archive.
+        if let ProjectScope::Only([]) = scope {
+            return Ok(ArchivedPage::default());
+        }
         let agent = self.profile_agent();
         let needle = query.trim();
         let entry = |row: &TaskRow| ArchivedSession {
@@ -726,7 +747,7 @@ impl SessionsService {
             archived_at: row.updated_at,
         };
         if !self.windowed() {
-            let matching = self.local_matches(needle, true, project_id).await?;
+            let matching = self.local_matches(needle, true, scope).await?;
             return Ok(ArchivedPage {
                 total: matching.len(),
                 sessions: matching
@@ -742,8 +763,10 @@ impl SessionsService {
             ("offset", offset.to_string()),
             ("limit", ArchivedPage::SIZE.to_string()),
         ];
-        if let Some(id) = project_id {
-            query.push(("project_id", id.to_owned()));
+        match scope {
+            ProjectScope::Every => {}
+            ProjectScope::Only([id]) => query.push(("project_id", id.clone())),
+            ProjectScope::Only(ids) => query.push(("project_ids", ids.join(","))),
         }
         if !needle.is_empty() {
             query.push(("q", needle.to_owned()));
@@ -1256,7 +1279,7 @@ fn counts_in(document: &Value) -> Option<HashMap<String, SessionCounts>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::services::composer::Effort;
     use crate::services::ui_state::keys;
@@ -1266,7 +1289,7 @@ mod tests {
     };
     use mobile_link::wire::{API_GENERATION, MESSAGE_PARTS_CAPABILITY, SESSION_LIST_CAPABILITY};
 
-    fn task(id: &str, project: &str, title: &str, updated: &str) -> Value {
+    pub(crate) fn task(id: &str, project: &str, title: &str, updated: &str) -> Value {
         json!({
             "id": id, "project_id": project, "title": title, "status": "completed",
             "branch": null, "worktree_deleted": false, "active_session_id": null,
@@ -1335,6 +1358,148 @@ mod tests {
             }
             _ => default_answer(r),
         });
+    }
+
+    /// A windowed desk holding `tasks`. `/rpc/session-list` pages them as
+    /// the host does, filtered by `archived`, `project_id`, the comma-separated
+    /// `project_ids` and `q` (a title substring, ignoring case); a status write
+    /// updates the task.
+    pub(crate) fn archive_desk(desk: &FakeDesk, tasks: Vec<Value>) {
+        let tasks = Arc::new(Mutex::new(tasks));
+        desk.answer(move |r| match (r.method.as_str(), router(r)) {
+            ("runtime.clientCapabilities.update", _) => vec![ok(
+                &r.id,
+                json!({"capabilities": [MESSAGE_PARTS_CAPABILITY, SESSION_LIST_CAPABILITY], "apiGeneration": API_GENERATION}),
+            )],
+            (_, Some(("GET", "/rpc/ui-state"))) => reply(r, 200, json!({"ui_state": {}})),
+            (_, Some(("GET", "/rpc/projects"))) => reply(r, 200, json!({"projects": []})),
+            (_, Some(("GET", "/rpc/session-list"))) => {
+                let query = &r.params["query"];
+                let projects: Option<Vec<&str>> = query["project_id"]
+                    .as_str()
+                    .map(|id| vec![id])
+                    .or_else(|| query["project_ids"].as_str().map(|ids| ids.split(',').collect()));
+                let archived = query["archived"] == "true";
+                let needle = query["q"].as_str().map(str::to_lowercase);
+                let number = |key: &str, default: usize| {
+                    query[key].as_str().map_or(default, |n| n.parse().unwrap())
+                };
+                let tasks = tasks.lock().unwrap();
+                let matching: Vec<&Value> = tasks
+                    .iter()
+                    .filter(|t| {
+                        (t["status"] == ARCHIVED_STATUS) == archived
+                            && projects.as_ref().is_none_or(|ids| {
+                                ids.contains(&t["project_id"].as_str().unwrap())
+                            })
+                            && needle.as_ref().is_none_or(|needle| {
+                                t["title"].as_str().unwrap().to_lowercase().contains(needle)
+                            })
+                    })
+                    .collect();
+                let page: Vec<&Value> = matching
+                    .iter()
+                    .skip(number("offset", 0))
+                    .take(number("limit", usize::MAX))
+                    .copied()
+                    .collect();
+                reply(r, 200, json!({"sessions": page, "total": matching.len()}))
+            }
+            (_, Some(("PATCH", path))) if path.ends_with("/status") => {
+                let id = path
+                    .trim_start_matches("/rpc/tasks/")
+                    .trim_end_matches("/status");
+                let mut tasks = tasks.lock().unwrap();
+                let task = tasks.iter_mut().find(|t| t["id"] == id).unwrap();
+                task["status"] = r.params["body"]["status"].clone();
+                reply(r, 200, json!({"task": task.clone()}))
+            }
+            _ => default_answer(r),
+        });
+    }
+
+    pub(crate) fn archived_task(id: &str, project: &str, title: &str, updated: &str) -> Value {
+        let mut task = task(id, project, title, updated);
+        task["status"] = json!(ARCHIVED_STATUS);
+        task
+    }
+
+    /// The `/rpc/session-list` queries the desk received.
+    fn session_list_queries(desk: &FakeDesk) -> Vec<Value> {
+        desk.received("request")
+            .iter()
+            .filter(|r| router(r) == Some(("GET", "/rpc/session-list")))
+            .map(|r| r.params["query"].clone())
+            .collect()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_archive_of_some_projects_asks_the_host_about_those_alone() {
+        let desk = FakeDesk::new();
+        archive_desk(
+            &desk,
+            vec![
+                archived_task("g1-a", "g1", "Draft in General", "2026-11-03T00:00:00Z"),
+                archived_task("g2-a", "g2", "Draft in old General", "2026-11-02T00:00:00Z"),
+                archived_task("p1-a", "p1", "Draft in a project", "2026-11-01T00:00:00Z"),
+            ],
+        );
+        let (_, sessions) = services(client(&desk).await);
+        sessions.start();
+        eventually("windowed", || sessions.windowed()).await;
+        let ids = |page: ArchivedPage| {
+            page.sessions
+                .into_iter()
+                .map(|s| s.session.id)
+                .collect::<Vec<_>>()
+        };
+
+        // No General project yet: nothing, and the host is not asked for every project's archive.
+        let none = sessions
+            .archived(ProjectScope::Only(&[]), "", 0)
+            .await
+            .unwrap();
+        assert_eq!(none, ArchivedPage::default());
+        assert!(session_list_queries(&desk).is_empty());
+
+        let one = ["g1".to_owned()];
+        assert_eq!(
+            ids(sessions
+                .archived(ProjectScope::Only(&one), "", 0)
+                .await
+                .unwrap()),
+            ["g1-a"]
+        );
+        let sent = session_list_queries(&desk);
+        assert_eq!(sent[0]["project_id"], "g1");
+        assert!(sent[0]["project_ids"].is_null());
+
+        let both = ["g1".to_owned(), "g2".to_owned()];
+        let page = sessions
+            .archived(ProjectScope::Only(&both), "", 0)
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(ids(page), ["g1-a", "g2-a"]);
+        assert_eq!(session_list_queries(&desk)[1]["project_ids"], "g1,g2");
+        assert!(session_list_queries(&desk)[1]["project_id"].is_null());
+        assert_eq!(
+            ids(sessions
+                .archived(ProjectScope::Only(&both), "old", 0)
+                .await
+                .unwrap()),
+            ["g2-a"]
+        );
+
+        assert_eq!(
+            sessions
+                .archived(ProjectScope::Every, "", 0)
+                .await
+                .unwrap()
+                .total,
+            3
+        );
+        sessions.client.link().stop();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1436,8 +1601,7 @@ mod tests {
         eventually("subscribed", || !desk.received("subscribe").is_empty()).await;
         let subscribe = desk.received("subscribe")[0].clone();
         assert_eq!(subscribe.params["stream"], ALL_TASKS_STREAM);
-        let mut archived = task("a1", "p1", "Old work", "2026-11-01T00:00:00Z");
-        archived["status"] = json!(ARCHIVED_STATUS);
+        let archived = archived_task("a1", "p1", "Old work", "2026-11-01T00:00:00Z");
         let mut details = task("s2", "p2", "Unrelated", "2026-12-02T00:00:00Z");
         details["last_summary"] = json!("請求書 PDF");
         details["note"] = json!("a.b");
@@ -1449,6 +1613,8 @@ mod tests {
                 "s1": task("s1", "p1", "Checkout flow", "2026-12-03T00:00:00Z"),
                 "s2": details,
                 "a1": archived,
+                "g1-a": archived_task("g1-a", "g1", "Chat", "2026-10-03T00:00:00Z"),
+                "g2-a": archived_task("g2-a", "g2", "Older chat", "2026-10-02T00:00:00Z"),
             }}]),
         );
         eventually("snapshot", || sessions.snapshot().received).await;
@@ -1468,10 +1634,42 @@ mod tests {
             assert_eq!(sessions.search(term).await.unwrap()[0].id, "s2");
         }
         assert!(sessions.search("a*b").await.unwrap().is_empty());
-        assert_eq!(sessions.archived(None, "shop", 0).await.unwrap().total, 1);
-        let page = sessions.archived(Some("p1"), "", 0).await.unwrap();
+        assert_eq!(
+            sessions
+                .archived(ProjectScope::Every, "shop", 0)
+                .await
+                .unwrap()
+                .total,
+            1
+        );
+        let shop = ["p1".to_owned()];
+        let page = sessions
+            .archived(ProjectScope::Only(&shop), "", 0)
+            .await
+            .unwrap();
         assert_eq!(page.total, 1);
         assert_eq!(page.sessions[0].session.id, "a1");
+        // Several projects: theirs alone; none: nothing at all.
+        let generals = ["g1".to_owned(), "g2".to_owned()];
+        let chats = sessions
+            .archived(ProjectScope::Only(&generals), "", 0)
+            .await
+            .unwrap();
+        assert_eq!(
+            chats
+                .sessions
+                .iter()
+                .map(|s| s.session.id.as_str())
+                .collect::<Vec<_>>(),
+            ["g1-a", "g2-a"]
+        );
+        assert_eq!(
+            sessions
+                .archived(ProjectScope::Only(&[]), "", 0)
+                .await
+                .unwrap(),
+            ArchivedPage::default()
+        );
         sessions.client.link().stop();
     }
 

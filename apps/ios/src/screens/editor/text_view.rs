@@ -320,8 +320,12 @@ impl TextView {
         let index = self.index_at(position, line_height);
         let editable = self.document.read(cx).is_editable();
         if editable {
+            edit_menu::ensure_text_input_responder(window);
             window.focus(&self.focus, cx);
-            window.request_virtual_keyboard();
+            if self.focus.is_focused(window) {
+                edit_menu::set_focused_input(cx.entity_id(), false);
+                window.request_virtual_keyboard();
+            }
         }
         if let Some(index) = index {
             let tapped_selection = !old_selection.is_empty() && old_selection.contains(&index);
@@ -348,8 +352,12 @@ impl TextView {
             }
         }
         if self.document.read(cx).is_editable() {
+            edit_menu::ensure_text_input_responder(window);
             window.focus(&self.focus, cx);
-            window.request_virtual_keyboard();
+            if self.focus.is_focused(window) {
+                edit_menu::set_focused_input(cx.entity_id(), false);
+                window.request_virtual_keyboard();
+            }
         }
         self.open_edit_menu(position, window, cx);
         cx.notify();
@@ -688,6 +696,12 @@ impl Element for TextElement {
         let editable = document.is_editable();
         let focus = view.focus.clone();
         if editable {
+            edit_menu::ensure_text_input_responder(window);
+            if focus.is_focused(window) {
+                edit_menu::set_focused_input(self.view.entity_id(), false);
+            } else {
+                edit_menu::clear_focused_input(self.view.entity_id());
+            }
             window.handle_input(
                 &focus,
                 ElementInputHandler::new(bounds, self.view.clone()),

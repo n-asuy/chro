@@ -2556,6 +2556,59 @@ async fn a_receive_only_subscription_stops_when_the_registry_drops_the_device() 
     }
 }
 
+#[tokio::test]
+async fn a_writer_revocation_delivers_4001_with_pongs_in_flight() {
+    let gate = Gate::new();
+    let server = listening_with(HubConfig {
+        caps: Caps {
+            websockets: 1,
+            ..Caps::default()
+        },
+        timing: Timing {
+            standing_recheck: Duration::ZERO,
+            ..Timing::default()
+        },
+        router: Some(gate.router()),
+        ..quiet_config()
+    })
+    .await;
+    let mut phone = connect_phone(server.port, TOKEN).await.unwrap();
+    phone
+        .call(
+            "runtime.clientCapabilities.update",
+            json!({"clientCapabilities": [], "apiGeneration": 1}),
+        )
+        .await;
+    phone
+        .send_rpc("request", json!({"method": "GET", "path": "/block"}))
+        .await;
+    gate.until_entered(1).await;
+
+    // Only the pending reply can discover the rotation. Queue control
+    // frames so the reader still has input when the writer closes.
+    server.link.rotate_token(server.device_id, &"ee".repeat(24));
+    for _ in 0..512 {
+        phone
+            .socket
+            .feed(Message::Pong(vec![0; 125]))
+            .await
+            .unwrap();
+    }
+    gate.release();
+    phone.socket.flush().await.unwrap();
+    assert_eq!(close_code(&mut phone.socket).await, Some(4001));
+    // Keep our write half open. Even on hosts that deliver a close before
+    // a reset, the server must still be draining until we send FIN.
+    tokio::time::timeout(WAIT, async {
+        while server.hub.table().connections_of(server.device_id) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the revoked session is gone");
+    assert!(server.hub.table().try_websocket().is_none());
+}
+
 /// A peer that stops reading: the writer's stuck write is bounded, and once
 /// the connection ends no writer task outlives it.
 #[tokio::test]

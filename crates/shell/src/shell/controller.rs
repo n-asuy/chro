@@ -131,6 +131,9 @@ impl ChroShell {
         self.sidebar_search.input.update(cx, |input, cx| {
             input.set_placeholder(locale.original_text(T::SidebarSearch), cx)
         });
+        self.archive_search_input.update(cx, |input, cx| {
+            input.set_placeholder(locale.original_text(T::ComposerSearchPlaceholder), cx)
+        });
         let overview_query = self
             .overview_project_search_input
             .read(cx)
@@ -358,7 +361,10 @@ impl ChroShell {
             .collect();
         Self::configure_palette_input(&palette_input, this.clone(), cx);
 
-        let archive_search_input = crate::input_chrome::build_text_input(cx, "Search...");
+        let archive_search_input = crate::input_chrome::build_text_input(
+            cx,
+            Locale::En.original_text(T::ComposerSearchPlaceholder),
+        );
         {
             let change_target = this.clone();
             let submit_target = this.clone();
@@ -8210,16 +8216,49 @@ impl ChroShell {
         cx.notify();
     }
 
-    /// Open the archive of `project_id` beside the trigger at `anchor_y`.
+    pub(super) fn chats_archive_open(&self) -> bool {
+        self.archive_list
+            .as_ref()
+            .is_some_and(|list| list.target() == archive_list::ArchiveTarget::Chats)
+    }
+
+    pub(super) fn open_chats_archive_popover(
+        &mut self,
+        anchor_y: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chats_archive_open() {
+            self.close_archive_popover();
+            self.restore_focus(window, cx);
+            cx.notify();
+            return;
+        }
+        let projects = self
+            .sessions
+            .read(cx)
+            .backend_projects()
+            .iter()
+            .filter(|project| project.is_general)
+            .map(|project| project.id)
+            .collect();
+        self.open_archive_popover(
+            archive_list::ArchiveScope::Chats(projects),
+            anchor_y,
+            window,
+            cx,
+        );
+    }
+
     pub(super) fn open_archive_popover(
         &mut self,
-        project_id: backend_protocol::ProjectId,
+        scope: archive_list::ArchiveScope,
         anchor_y: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.dismiss_sidebar_preview();
-        let (list, request) = archive_list::ArchiveList::open(project_id);
+        let (list, request) = archive_list::ArchiveList::open(scope);
         self.archive_list = Some(list);
         self.archive_popover_anchor_y = anchor_y;
         self.reset_archive_selection();
@@ -8229,7 +8268,9 @@ impl ChroShell {
         self.session_menu = None;
         self.archive_search_input
             .update(cx, |input, cx| input.set_content("", cx));
-        self.fetch_archive_page(request, cx);
+        if let Some(request) = request {
+            self.fetch_archive_page(request, cx);
+        }
         self.archive_search_input
             .read(cx)
             .focus_handle()
@@ -8291,7 +8332,9 @@ impl ChroShell {
         };
         let request = list.search(query);
         self.reset_archive_selection();
-        self.fetch_archive_page(request, cx);
+        if let Some(request) = request {
+            self.fetch_archive_page(request, cx);
+        }
         cx.notify();
     }
 

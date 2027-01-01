@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.87
+
+- Open the archive at the right of **Chats** in the desktop sidebar or in **Sessions** on iPhone without collapsing the section. Search and restore archived chats, including older chats from **General**. On iPhone, project archive buttons line up on the right. On desktop, the Japanese label is now **汎用チャット**, the search hint follows your language setting, and the **Restore** tooltip disappears after you restore a chat
+- On iPhone, **Sessions**, **Inbox**, **Automations**, and **Search** now use single-line headers, leaving more room for your lists. **Connecting…** appears beside the title
+- When you choose a project on iPhone, **New chat in** and **Done** stay below the status bar as you scroll. **No project** comes first. Tap **Filter projects…** to bring up the keyboard and scroll through matches above it
+- On iPhone, use the keyboard’s paste bar or the edit menu to paste links from other apps and multiline text into the composer, text fields, or editor. Focusing a field no longer prompts you to paste, and links no longer turn into temporary file paths. You can’t copy or cut masked text
+
 ## 0.1.86
 
 - Your Cloud sessions now share one machine, with a separate sandbox for each session. Open **Cloud** in the header to see which sessions are using it. In **Settings › Cloud & locations**, check agent sign-ins and change the machine size immediately or after all active turns finish

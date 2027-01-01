@@ -184,12 +184,20 @@ impl TextInput {
         self.last_bounds
     }
 
+    fn focus_for_editing(&self, window: &mut Window, cx: &mut Context<Self>) {
+        edit_menu::ensure_text_input_responder(window);
+        window.focus(&self.focus_handle, cx);
+        if self.focus_handle.is_focused(window) {
+            edit_menu::set_focused_input(cx.entity_id(), self.masked);
+            window.request_virtual_keyboard();
+        }
+    }
+
     /// Focuses the field, opens the virtual keyboard, and presents the native
     /// iOS edit menu (`Cut` / `Copy` / `Paste` / `Select All`) over the caret
     /// or current selection.
     pub fn open_edit_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus_handle, cx);
-        window.request_virtual_keyboard();
+        self.focus_for_editing(window, cx);
         let target = self.menu_target_bounds(window);
         let range = self.sanitize_range(self.selected_range.clone());
         let spec = EditMenuSpec {
@@ -419,8 +427,7 @@ impl TextInput {
         let old_selection = self.sanitize_range(self.selected_range.clone());
         let old_cursor = self.cursor_offset();
 
-        window.focus(&self.focus_handle, cx);
-        window.request_virtual_keyboard();
+        self.focus_for_editing(window, cx);
         self.is_selecting = true;
 
         let at = self.index_for_mouse_position(event.position);
@@ -965,6 +972,12 @@ impl Element for TextElement {
         if native_dirty {
             window.notify_text_input_changed(&focus_handle);
         }
+        edit_menu::ensure_text_input_responder(window);
+        if focus_handle.is_focused(window) {
+            edit_menu::set_focused_input(self.input.entity_id(), self.input.read(cx).masked);
+        } else {
+            edit_menu::clear_focused_input(self.input.entity_id());
+        }
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
@@ -1131,6 +1144,52 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div().w(px(280.0)).child(self.0.clone())
         }
+    }
+
+    #[gpui::test]
+    fn keyboard_paste_flattens_lines_without_submitting(cx: &mut TestAppContext) {
+        cx.update(crate::theme::Theme::install_for_tests);
+        let (host, cx) = cx.add_window_view(|_, cx| Host(TextInput::build(cx, "")));
+        let input = host.read_with(cx, |host, _| host.0.clone());
+        input.update_in(cx, |input, window, cx| {
+            input.set_on_submit(|_, _, _| panic!("paste submitted the field"));
+            input.set_content("前後", cx);
+            input.set_selected_text_range(1..1, window, cx);
+            for text in ["https://x.com/example", "\n", "one\r\ntwo\nthree", "\r\n"] {
+                input.replace_text_in_range(None, edit_menu::paste_for_insertion(text), window, cx);
+            }
+            assert_eq!(input.content(), "前https://x.com/example one two three 後");
+        });
+        cx.run_until_parked();
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    #[gpui::test]
+    fn masked_selection_cannot_be_copied_or_cut(cx: &mut TestAppContext) {
+        cx.update(crate::theme::Theme::install_for_tests);
+        let (host, cx) = cx.add_window_view(|_, cx| Host(TextInput::build(cx, "")));
+        let input = host.read_with(cx, |host, _| host.0.clone());
+        input.update_in(cx, |input, window, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("unchanged".into()));
+            input.set_content("secret", cx);
+            input.set_masked(true);
+            input.set_selected_text_range(0..6, window, cx);
+            input.open_edit_menu(window, cx);
+            let spec = edit_menu::active_spec_for_tests().unwrap();
+            assert!(!spec.can_copy && !spec.can_cut && spec.can_paste);
+            assert!(!edit_menu::allows_copy_or_cut());
+            input.copy(&Copy, window, cx);
+            input.cut(&Cut, window, cx);
+            assert_eq!(input.content(), "secret");
+            assert_eq!(
+                edit_menu::read_clipboard_text(cx).as_deref(),
+                Some("unchanged")
+            );
+            input.set_masked(false);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(edit_menu::allows_copy_or_cut());
     }
 
     #[gpui::test]

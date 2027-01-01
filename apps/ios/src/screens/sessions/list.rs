@@ -14,7 +14,7 @@ use super::sheets::{
 };
 use super::store::{self, Workspace};
 use crate::screens::automations::future_relative_time;
-use crate::screens::connecting::connecting_bar;
+use crate::screens::connecting::connecting_trailing;
 use crate::screens::inbox::pr_badge;
 use crate::services::conversation::Relation;
 use crate::services::projects::ProjectBadgeColor;
@@ -24,7 +24,7 @@ use crate::shell::tabs::covered_bottom;
 use crate::shell::Route;
 use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
-use crate::ui::{glyphs, icon};
+use crate::ui::{glyphs, icon, tab_header};
 use crate::ui::{menu, search_field::bare_input, text_input::TextInput};
 use chrono::{DateTime, Local, Utc};
 use gpui::{
@@ -226,43 +226,45 @@ impl SessionListScreen {
         sheets.update(cx, |sheets, cx| sheets.present(view, tall, cx));
     }
 
-    /// Top title bar: Agent status and Settings, at the trailing edge. The
-    /// release notes and feedback open from Settings.
-    fn title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        use crate::screens::system::{open_agent_status, open_settings};
-        let system = self.workspace.read(cx).system.clone();
-        let bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .h(px(44.))
-            .px(px(6.))
-            .child(div().flex_1());
-        let Some(system) = system else {
-            return bar;
+    /// The tab's one-line header: the title, then its tools at the trailing
+    /// edge, or `Connecting…` until the desktop answers.
+    fn header(&self, connected: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let trailing = if connected {
+            self.tools(cx)
+        } else {
+            Some(connecting_trailing(cx))
         };
+        tab_header("Sessions", trailing, cx)
+    }
+
+    /// Agent status and Settings. The release notes and feedback open from
+    /// Settings.
+    fn tools(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::screens::system::{open_agent_status, open_settings};
+        let system = self.workspace.read(cx).system.clone()?;
         let (status, settings) = (system.clone(), system);
-        bar.child(
+        let status = tool_button("agent-status", "terminal", 18., cx, move |_, _, cx| {
+            open_agent_status(&status, cx)
+        });
+        let settings = tool_button("settings", "settings", 18., cx, move |_, window, cx| {
+            open_settings(&settings, None, window, cx)
+        });
+        Some(
             div()
-                .debug_selector(|| "title-agent-status".into())
-                .child(tool_button(
-                    "agent-status",
-                    "terminal",
-                    18.,
-                    cx,
-                    move |_, _, cx| open_agent_status(&status, cx),
-                )),
-        )
-        .child(
-            div()
-                .debug_selector(|| "title-settings".into())
-                .child(tool_button(
-                    "settings",
-                    "settings",
-                    18.,
-                    cx,
-                    move |_, window, cx| open_settings(&settings, None, window, cx),
-                )),
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .debug_selector(|| "title-agent-status".into())
+                        .child(status),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "title-settings".into())
+                        .child(settings),
+                )
+                .into_any_element(),
         )
     }
 
@@ -373,12 +375,7 @@ impl SessionListScreen {
         let layout = &sections.layout;
         let rows_context = &sections.rows;
         let collapsed = workspace.preferences().collapsed_sections.clone();
-        let scratch = workspace
-            .projects()
-            .scratch_project_ids
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>();
+        let scratch = workspace.scratch_project_ids();
         self.anchors.borrow_mut().clear();
         let mut column: Vec<AnyElement> = Vec::new();
 
@@ -551,6 +548,7 @@ impl SessionListScreen {
             .id(ElementId::Name(
                 format!("section-{}", section.as_str()).into(),
             ))
+            .debug_selector(move || format!("section-{}", section.as_str()))
             .mt(px(8.))
             .h(px(36.))
             .pl(px(10.))
@@ -579,6 +577,31 @@ impl SessionListScreen {
                 )
             })
             .child(div().flex_1())
+            .when(section == SessionListSection::Chats, |header| {
+                let has_archived = self.workspace.read(cx).has_archived_chats();
+                header.child(
+                    div()
+                        .id("chats-archive")
+                        .debug_selector(|| "chats-archive".into())
+                        .size(px(36.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(6.))
+                        .active(|s| s.bg(p.pressed))
+                        .child(icon(
+                            "archive",
+                            15.5,
+                            if has_archived { p.t300 } else { p.t400 },
+                        ))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            let view = ArchiveSheet::chats(this.workspace.downgrade(), cx);
+                            this.present(view, false, cx);
+                        })),
+                )
+            })
             .when(with_actions, |header| {
                 let customize_ws = self.workspace.downgrade();
                 let add_ws = self.workspace.downgrade();
@@ -708,7 +731,31 @@ impl SessionListScreen {
             )
             .child(
                 div()
+                    .id(ElementId::Name(format!("project-new-{id}").into()))
+                    .size(px(36.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .active(|s| s.bg(p.pressed))
+                    .child(icon("plus", 16.5, p.t300))
+                    .on_click({
+                        let id = id.clone();
+                        let workspace = self.workspace.clone();
+                        move |_, window, cx| {
+                            cx.stop_propagation();
+                            let route = Route::NewSession {
+                                project_id: id.clone(),
+                            };
+                            store::push(&workspace.downgrade(), route, window, cx);
+                        }
+                    }),
+            )
+            .child(
+                div()
                     .id(ElementId::Name(format!("project-archive-{id}").into()))
+                    .debug_selector(|| format!("project-archive-{id}"))
                     .size(px(36.))
                     .flex_none()
                     .flex()
@@ -729,29 +776,6 @@ impl SessionListScreen {
                                 ArchiveSheet::view(this.workspace.downgrade(), id.clone(), cx);
                             this.present(view, false, cx);
                         })
-                    }),
-            )
-            .child(
-                div()
-                    .id(ElementId::Name(format!("project-new-{id}").into()))
-                    .size(px(36.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .active(|s| s.bg(p.pressed))
-                    .child(icon("plus", 16.5, p.t300))
-                    .on_click({
-                        let id = id.clone();
-                        let workspace = self.workspace.clone();
-                        move |_, window, cx| {
-                            cx.stop_propagation();
-                            let route = Route::NewSession {
-                                project_id: id.clone(),
-                            };
-                            store::push(&workspace.downgrade(), route, window, cx);
-                        }
                     }),
             )
             .on_click({
@@ -1422,11 +1446,6 @@ impl Render for SessionListScreen {
         // Which screens of other modules exist is read once, with the window at hand.
         store::screens(&self.workspace.downgrade(), window, cx);
         let connected = self.workspace.read(cx).connection.read(cx).is_connected();
-        let bar = if connected {
-            self.title_bar(cx).into_any_element()
-        } else {
-            connecting_bar(cx).into_any_element()
-        };
         // The keyboard is up for the search field: New chat waits below it.
         let typing = window.insets().ime.bottom > Pixels::ZERO;
         let floats_new_chat = !typing;
@@ -1437,8 +1456,7 @@ impl Render for SessionListScreen {
             .flex()
             .flex_col()
             .bg(p.bg)
-            .child(bar)
-            .child(div().px(px(8.)).child(page_title("Sessions", cx)))
+            .child(self.header(connected, cx))
             .child(search::field(&self.filter, true, window, cx))
             .child(
                 div()
@@ -1488,18 +1506,6 @@ impl Render for SessionListScreen {
                     .child(self.new_chat_bar(window, cx))
             })
     }
-}
-
-/// A tab's large title, inside the tab's 8pt margin.
-pub fn page_title(title: &'static str, cx: &App) -> impl IntoElement {
-    div()
-        .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
-        .px(px(12.))
-        .pt(px(4.))
-        .pb(px(8.))
-        .text_style(TextStyle::new(32.).weight(700.))
-        .text_color(cx.palette().fg)
-        .child(title)
 }
 
 /// `.ib` at a given glyph size: 44×44 in tertiary text.
@@ -1638,7 +1644,10 @@ fn connector_color() -> Hsla {
 mod tests {
     use super::*;
     use crate::screens::sessions::layout::tests::session;
+    use crate::screens::sessions::sheets::tests::{archive_queries, until};
     use crate::services::projects::ProjectSummary;
+    use crate::services::sessions::tests::{archive_desk, archived_task};
+    use crate::services::sessions::SessionSummary;
     use crate::services::Client;
     use crate::shell::{Sheets, Shell, Toasts};
     use gpui::{size, TestAppContext};
@@ -1658,8 +1667,20 @@ mod tests {
             .collect()
     }
 
-    #[gpui::test]
-    fn new_chat_floats_over_the_tab_bar_wherever_the_list_is_scrolled(cx: &mut TestAppContext) {
+    /// The Sessions screen over a desk that `answer` sets up, holding
+    /// `projects()` and `sessions` with `install` applied. Keep the runtime
+    /// alive for the test: the link runs on it.
+    fn open_list(
+        cx: &mut TestAppContext,
+        sessions: Vec<SessionSummary>,
+        answer: impl FnOnce(&FakeDesk),
+        install: impl FnOnce(&mut Workspace) + 'static,
+    ) -> (
+        Entity<SessionListScreen>,
+        &mut gpui::VisualTestContext,
+        tokio::runtime::Runtime,
+        FakeDesk,
+    ) {
         cx.executor().allow_parking();
         cx.update(|cx| {
             crate::theme::Theme::install_for_tests(cx);
@@ -1670,47 +1691,138 @@ mod tests {
             .enable_all()
             .build()
             .expect("a runtime");
-        let _entered = runtime.enter();
         let desk = FakeDesk::new();
-        let link = desk.link(&desk.offer().device_token);
-        link.start();
-        let client = Client::new(link, runtime.handle().clone());
+        answer(&desk);
+        let (list, cx) = {
+            let _entered = runtime.enter();
+            let link = desk.link(&desk.offer().device_token);
+            link.start();
+            let client = Client::new(link, runtime.handle().clone());
+            cx.add_window_view(move |_, cx| {
+                let shell = Shell {
+                    sheets: cx.new(|_| Sheets::new(None)),
+                    toasts: cx.new(|_| Toasts::default()),
+                };
+                let defaults = Arc::new(crate::store::MemoryDefaults::default());
+                let (system, _) = crate::screens::system::SystemContext::new(
+                    client.clone(),
+                    shell.clone(),
+                    defaults,
+                );
+                let workspace = cx.new(|cx| {
+                    let mut w = Workspace::new(client.clone(), shell.clone(), cx);
+                    w.install_list_fixture(projects(), sessions);
+                    w.system = Some(system);
+                    install(&mut w);
+                    w
+                });
+                SessionListScreen::new(workspace, cx)
+            })
+        };
+        cx.simulate_resize(size(px(402.), px(874.)));
+        (list, cx, runtime, desk)
+    }
+
+    fn draw(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn the_chats_header_opens_their_archive_and_leaves_the_section_open(cx: &mut TestAppContext) {
+        let (list, cx, _runtime, desk) = open_list(
+            cx,
+            vec![session("live", "app", "Review", 1)],
+            |desk| {
+                archive_desk(
+                    desk,
+                    vec![archived_task(
+                        "chat",
+                        "general",
+                        "Trip plan",
+                        "2026-11-03T00:00:00Z",
+                    )],
+                )
+            },
+            |w| w.install_chats_fixture(&[("general", 1)]),
+        );
+        until(cx, "the desk offers the session window", |_| {
+            !desk.received("subscribe").is_empty()
+        });
+        draw(cx);
+        let collapse_writes = |desk: &FakeDesk| {
+            desk.received("request")
+                .iter()
+                .filter(|r| r.params["method"] == "PUT" && r.params["path"] == "/rpc/ui-state")
+                .count()
+        };
+
+        // The archive button sits at the end of the Chats header, a project row's size.
+        let header = cx.debug_bounds("section-chats").expect("the Chats header");
+        let button = cx
+            .debug_bounds("chats-archive")
+            .expect("its archive button");
+        let project = cx
+            .debug_bounds("project-archive-app")
+            .expect("the project archive button");
+        assert_eq!(button.center().x, project.center().x);
+        assert_eq!(button.size, project.size);
+        assert_eq!(button.size, size(px(36.), px(36.)));
+        assert_eq!(button.center().y, header.center().y);
+        assert_eq!(button.right(), header.right() - px(4.));
+        list.read_with(cx, |list, cx| {
+            assert!(list.workspace.read(cx).has_archived_chats());
+        });
+
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        until(cx, "the Chats archive asked for its page", |_| {
+            !archive_queries(&desk).is_empty()
+        });
+        assert_eq!(archive_queries(&desk)[0]["project_id"], "general");
+        list.read_with(cx, |list, cx| {
+            let workspace = list.workspace.read(cx);
+            assert!(workspace.shell.sheets.read(cx).is_presented());
+            assert!(!workspace
+                .preferences()
+                .collapsed_sections
+                .contains(&SessionListSection::Chats));
+        });
+        assert_eq!(collapse_writes(&desk), 0, "the tap stays on the button");
+
+        // Elsewhere on the header, a tap folds the section.
+        cx.simulate_click(
+            gpui::point(header.left() + px(20.), header.center().y),
+            gpui::Modifiers::none(),
+        );
+        until(cx, "the header folded the section", |_| {
+            collapse_writes(&desk) == 1
+        });
+
+        // Nothing archived: the icon dims as a project row's does.
+        list.update(cx, |list, cx| {
+            list.workspace.update(cx, |w, _| {
+                w.install_chats_fixture(&[("general", 0)]);
+                assert!(!w.has_archived_chats());
+            })
+        });
+    }
+
+    #[gpui::test]
+    fn new_chat_floats_over_the_tab_bar_wherever_the_list_is_scrolled(cx: &mut TestAppContext) {
         let sessions = projects()
             .iter()
             .flat_map(|project| {
                 (0..8).map(|i| session(&format!("{}-{i}", project.id), &project.id, "Review", i))
             })
             .collect();
-        let (list, cx) = cx.add_window_view(move |_, cx| {
-            let shell = Shell {
-                sheets: cx.new(|_| Sheets::new(None)),
-                toasts: cx.new(|_| Toasts::default()),
-            };
-            let defaults = Arc::new(crate::store::MemoryDefaults::default());
-            let (system, _) =
-                crate::screens::system::SystemContext::new(client.clone(), shell.clone(), defaults);
-            let workspace = cx.new(|cx| {
-                let mut w = Workspace::new(client.clone(), shell.clone(), cx);
-                w.install_list_fixture(projects(), sessions);
-                w.system = Some(system);
-                w
-            });
-            SessionListScreen::new(workspace, cx)
-        });
-        cx.simulate_resize(size(px(402.), px(874.)));
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, _| window.refresh());
-            cx.run_until_parked();
-        };
+        let (list, cx, runtime, _desk) = open_list(cx, sessions, |_| {}, |_| {});
+        let _entered = runtime.enter();
         // The title bar's tools are drawn once the desktop answers.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !list.read_with(cx, |list, cx| {
-            list.workspace.read(cx).connection.read(cx).is_connected()
-        }) {
-            assert!(std::time::Instant::now() < deadline, "the desk connects");
-            cx.run_until_parked();
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        until(cx, "the desk connects", |cx| {
+            list.read_with(cx, |list, cx| {
+                list.workspace.read(cx).connection.read(cx).is_connected()
+            })
+        });
         draw(cx);
 
         // The title bar keeps Agent status and Settings only, at its end.
@@ -1718,6 +1830,14 @@ mod tests {
         let settings = cx.debug_bounds("title-settings").unwrap();
         assert_eq!(settings.left(), status.right());
         assert_eq!(settings.right(), px(402. - 6.));
+        // One line: the title shares the row with the tools, no bar above it.
+        let header = cx.debug_bounds("tab-header").unwrap();
+        let title = cx.debug_bounds("tab-title").unwrap();
+        assert_eq!(header.top(), px(0.));
+        assert_eq!(header.size.height, px(crate::ui::TAB_HEADER_HEIGHT));
+        assert_eq!(title.left(), px(20.));
+        assert!(f32::from(title.center().y - settings.center().y).abs() <= 1.);
+        assert!(title.right() <= status.left());
 
         let button = cx.debug_bounds("new-chat").expect("New chat floats");
         let chip = cx.debug_bounds("new-chat-project").expect("its project");

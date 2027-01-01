@@ -237,6 +237,9 @@ pub struct SessionPage {
 pub struct SessionListQuery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<ProjectId>,
+    /// Comma-separated project identifiers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_ids: Option<String>,
     #[serde(default)]
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +256,7 @@ impl Default for SessionListQuery {
     fn default() -> Self {
         Self {
             project_id: None,
+            project_ids: None,
             archived: false,
             q: None,
             ids: None,

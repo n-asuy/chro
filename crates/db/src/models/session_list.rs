@@ -262,6 +262,8 @@ pub struct SessionCounts {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SessionQuery {
     pub project_id: Option<Uuid>,
+    /// When nonempty, restrict both the page and the total to these projects.
+    pub project_ids: Vec<Uuid>,
     /// Archived sessions instead of live ones.
     pub archived: bool,
     /// Literal substring of the title, summary, note, branch or project name.
@@ -324,10 +326,16 @@ impl SessionListItem {
             if let Some(project_id) = query.project_id {
                 builder.push(" AND t.project_id = ").push_bind(project_id);
             }
-            if !query.ids.is_empty() {
-                builder.push(" AND t.id IN (");
+            for (clause, values) in [
+                (" AND t.project_id IN (", &query.project_ids),
+                (" AND t.id IN (", &query.ids),
+            ] {
+                if values.is_empty() {
+                    continue;
+                }
+                builder.push(clause);
                 let mut ids = builder.separated(", ");
-                for id in &query.ids {
+                for id in values {
                     ids.push_bind(*id);
                 }
                 builder.push(")");
@@ -766,6 +774,45 @@ mod tests {
             vec!["100% coverage"],
             "wildcards are literal"
         );
+    }
+
+    #[tokio::test]
+    async fn archive_search_pages_across_only_the_requested_projects() {
+        let pool = migrated_pool().await;
+        let current = project(&pool, "/tmp/current", "current").await;
+        let old = project(&pool, "/tmp/old", "old").await;
+        let other = project(&pool, "/tmp/other", "other").await;
+        for (repo, title, minute) in [
+            (&old, "login old", 1),
+            (&current, "login current", 2),
+            (&other, "login unrelated", 3),
+            (&old, "logout", 4),
+        ] {
+            archive(&pool, &task(&pool, repo, title, minute).await).await;
+        }
+        task(&pool, &current, "login live", 5).await;
+
+        let mut query = SessionQuery {
+            project_ids: vec![current.id, old.id],
+            archived: true,
+            text: Some("login".into()),
+            limit: 1,
+            ..Default::default()
+        };
+        let first = SessionListItem::query(&pool, &query).await.unwrap();
+        assert_eq!(
+            (page_titles(&first), first.total),
+            (vec!["login current"], 2)
+        );
+        query.offset = 1;
+        let second = SessionListItem::query(&pool, &query).await.unwrap();
+        assert_eq!((page_titles(&second), second.total), (vec!["login old"], 2));
+
+        query.offset = 0;
+        query.project_id = Some(other.id);
+        let none = SessionListItem::query(&pool, &query).await.unwrap();
+        assert!(none.sessions.is_empty());
+        assert_eq!(none.total, 0);
     }
 
     #[tokio::test]

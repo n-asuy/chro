@@ -58,7 +58,7 @@ use tokio_tungstenite::{
 };
 
 use super::{
-    connections::WriterSlot,
+    connections::{AuthenticatedSlot, WriterSlot},
     dispatch::{Outbound, Queued},
     link::{
         Authenticated, DeviceGrant, DeviceLink, FrameKind, Rejection, Responder, SecureChannel,
@@ -457,6 +457,7 @@ fn close_frame(code: u16, reason: &str) -> Message {
 }
 
 type Socket = WebSocketStream<TcpStream>;
+type SocketSink = futures::stream::SplitSink<Socket, Message>;
 
 async fn serve(hub: Arc<MobileHub>, stream: TcpStream, peer: SocketAddr) {
     let accepted_at = Instant::now();
@@ -527,8 +528,7 @@ async fn serve(hub: Arc<MobileHub>, stream: TcpStream, peer: SocketAddr) {
         .table()
         .authenticated(authenticated.grant.device_id, &key);
     tracing::info!(device = %authenticated.grant.device_id, source = source.as_str(), "phone connected");
-    run(hub, socket, authenticated, slot.cancelled()).await;
-    drop(slot);
+    run(hub, socket, authenticated, slot).await;
 }
 
 enum HandshakeEnd {
@@ -590,8 +590,9 @@ async fn run(
     hub: Arc<MobileHub>,
     socket: Socket,
     authenticated: Authenticated,
-    revoked: tokio_util::sync::CancellationToken,
+    slot: AuthenticatedSlot,
 ) {
+    let revoked = slot.cancelled();
     let Authenticated { channel, grant, .. } = authenticated;
     let channel: Arc<Mutex<Box<dyn SecureChannel>>> = Arc::new(Mutex::new(channel));
     let (sink, mut inbound) = socket.split();
@@ -630,8 +631,7 @@ async fn run(
         tokio::time::interval_at(Instant::now() + timing.heartbeat, timing.heartbeat);
     let mut missed_pongs = 0u32;
     let mut decryption_failures = 0u32;
-    let mut writer_ended = false;
-    let mut oversized = false;
+    let mut writer_result = None;
 
     let close = |code: u16, reason: &'static str| {
         let _ = command_tx.send(WriterCommand::Close(code, reason));
@@ -642,8 +642,8 @@ async fn run(
             _ = revoked.cancelled() => break true,
             // The writer stops on a failed or stuck write and on a revoked
             // standing; the connection ends with it.
-            _ = &mut writer, if !writer_ended => {
-                writer_ended = true;
+            result = &mut writer => {
+                writer_result = Some(result);
                 break false;
             }
             _ = heartbeat.tick() => {
@@ -669,7 +669,6 @@ async fn run(
             }
             Some(Ok(Message::Ping(_) | Message::Frame(_))) => continue,
             Some(Err(tungstenite::Error::Capacity(_))) => {
-                oversized = true;
                 close(1009, "Message too big");
                 break false;
             }
@@ -705,47 +704,41 @@ async fn run(
     dispatch.abort();
     session.close();
     drop(session);
-    if !writer_ended {
-        // A terminated connection drops TCP without a close handshake;
-        // otherwise the writer gets a short grace to send its close frame.
-        let deadline = Instant::now() + timing.close_grace;
-        let closed_in_time = !terminated && {
-            drop(command_tx);
-            match tokio::time::timeout_at(deadline, &mut writer).await {
-                Ok(Ok(sink)) => {
-                    if oversized {
-                        if let Ok(mut socket) = sink.reunite(inbound) {
-                            // Frame limits are checked before the payload is read.
-                            // Dropping TCP with unread input can reset the connection
-                            // on Windows and discard the 1009 we just flushed. Half
-                            // close, then discard input with bounded memory within
-                            // the existing close grace. Never allocate the payload.
-                            let _ = tokio::time::timeout_at(deadline, async {
-                                let stream = socket.get_mut();
-                                stream.shutdown().await?;
-                                tokio::io::copy(stream, &mut tokio::io::sink()).await
-                            })
-                            .await;
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            }
-        };
-        if !closed_in_time {
-            // Dropping a JoinHandle would detach a writer stuck on a peer
-            // that stopped reading, keeping its socket and queue alive.
+    let deadline = Instant::now() + timing.close_grace;
+    drop(command_tx);
+    if writer_result.is_none() && !terminated {
+        writer_result = tokio::time::timeout_at(deadline, &mut writer).await.ok();
+    }
+    // A draining socket still counts against the transport caps, but it
+    // can no longer serve requests or grant its source a pairing exemption.
+    drop(slot);
+    match writer_result {
+        None => {
+            // Never detach a writer blocked on a peer that stopped reading.
             writer.abort();
             let _ = writer.await;
         }
+        Some(Ok(Some((sink, close_deadline)))) => {
+            // Unread input (even a heartbeat pong) can make Windows reset
+            // TCP and discard our flushed close. Half-close and drain raw
+            // bytes within the same grace, without buffering whole frames.
+            if let Ok(mut socket) = sink.reunite(inbound) {
+                let _ = tokio::time::timeout_at(deadline.min(close_deadline), async {
+                    let stream = socket.get_mut();
+                    stream.shutdown().await?;
+                    tokio::io::copy(stream, &mut tokio::io::sink()).await
+                })
+                .await;
+            }
+        }
+        Some(Ok(None) | Err(_)) => {}
     }
     tracing::info!(device = %grant.device_id, terminated, "phone disconnected");
 }
 
 /// A connection's socket writer and what it checks before sending.
 struct Writer {
-    sink: futures::stream::SplitSink<Socket, Message>,
+    sink: SocketSink,
     channel: Arc<Mutex<Box<dyn SecureChannel>>>,
     link: Arc<dyn DeviceLink>,
     grant: DeviceGrant,
@@ -762,8 +755,14 @@ impl Writer {
         )
     }
 
-    async fn close(&mut self, code: u16, reason: &str) {
-        self.send(close_frame(code, reason)).await;
+    // SinkExt::send flushes the close before handing the socket back.
+    async fn close(mut self, code: u16, reason: &str) -> Option<(SocketSink, Instant)> {
+        // A standing recheck can initiate a close before the reader exits.
+        let deadline = Instant::now() + self.timing.close_grace;
+        tokio::time::timeout_at(deadline, self.send(close_frame(code, reason)))
+            .await
+            .ok()?
+            .then_some((self.sink, deadline))
     }
 
     async fn finish(&mut self) {
@@ -778,7 +777,7 @@ async fn write(
     mut writer: Writer,
     mut outbound: mpsc::Receiver<Queued>,
     mut commands: mpsc::UnboundedReceiver<WriterCommand>,
-) -> futures::stream::SplitSink<Socket, Message> {
+) -> Option<(SocketSink, Instant)> {
     // The connection authenticated just now.
     let mut standing_read_at = Instant::now();
     loop {
@@ -787,20 +786,18 @@ async fn write(
             command = commands.recv() => match command {
                 Some(WriterCommand::Ping) => (Message::Ping(Vec::new()), None),
                 Some(WriterCommand::Close(code, reason)) => {
-                    writer.close(code, reason).await;
-                    return writer.sink;
+                    return writer.close(code, reason).await;
                 }
                 None => {
                     writer.finish().await;
-                    return writer.sink;
+                    return None;
                 }
             },
             queued = outbound.recv() => match queued {
                 Some(queued) => {
                     if standing_read_at.elapsed() >= writer.timing.standing_recheck {
                         if writer.link.standing(&writer.grant) == Standing::Revoked {
-                            writer.close(CLOSE_INVALID, "Unauthorized").await;
-                            return writer.sink;
+                            return writer.close(CLOSE_INVALID, "Unauthorized").await;
                         }
                         standing_read_at = Instant::now();
                     }
@@ -819,18 +816,17 @@ async fn write(
                 // Every session is gone; wait for the reader to finish.
                 None => match commands.recv().await {
                     Some(WriterCommand::Close(code, reason)) => {
-                        writer.close(code, reason).await;
-                        return writer.sink;
+                        return writer.close(code, reason).await;
                     }
                     _ => {
                         writer.finish().await;
-                        return writer.sink;
+                        return None;
                     }
                 },
             },
         };
         if !writer.send(message).await {
-            return writer.sink;
+            return None;
         }
     }
 }

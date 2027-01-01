@@ -627,9 +627,9 @@ impl Render for ChroShell {
                 ))
                 .children(self.surfaces.render_overlay(
                     "archive",
-                    self.archive_list.as_ref().map(|list| list.project_id()),
+                    self.archive_list.as_ref().map(archive_list::ArchiveList::target),
                     POPUP_DURATION,
-                    |project_id| self.archive_popover(project_id, window, cx),
+                    |_| self.archive_popover(window, cx),
                 ))
                 .when_some(self.sidebar_preview_visible, |root, task_id| {
                     root.child(self.sidebar_session_preview(task_id, window, cx))

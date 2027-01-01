@@ -384,7 +384,8 @@ impl ChroShell {
                     Region::Edge => shell.render_edge(window, cx),
                     Region::TopBar => shell.top_bar(window, cx),
                     Region::Tooltip => div()
-                        .size_full()
+                        .absolute()
+                        .inset_0()
                         .children(
                             shell.surfaces.render_overlay(
                                 "tooltip",
@@ -426,7 +427,9 @@ impl ChroShell {
                 cx,
             );
             view.update(cx, |view, _| {
-                view.cached = !matches!(key, Region::Center | Region::Session(_))
+                // The deferred tooltip must sample its exit animation after
+                // the trigger disappears, including when an archive row is restored.
+                view.cached = !matches!(key, Region::Center | Region::Session(_) | Region::Tooltip)
             });
             if matches!(key, Region::Composer(_) | Region::SessionHeader(_)) {
                 view.update(cx, |view, cx| {

@@ -36,12 +36,38 @@ struct Layer {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Shape {
-    /// Takes its content's height.
+    /// Takes its content's height, up to [`fitted_max_height`].
     Fitted,
-    /// Covers 92% of the screen.
+    /// Covers 92% of the screen, below the status bar.
     Tall,
     /// Fitted, its page grey under white tables.
     Grouped,
+}
+
+/// The tallest a fitted sheet grows: the scrim always shows above it, so a
+/// tap there (or a pull on the grabber) closes it however long its content.
+fn fitted_max_height(screen: Pixels, top_inset: Pixels) -> Pixels {
+    (screen - top_inset - px(16.))
+        .min(screen * 0.88)
+        .max(px(180.))
+}
+
+/// The grabber's row at the top of every panel.
+const GRABBER_ROW: f32 = 13.;
+
+/// The panel's padding under its content: 30pt above the screen's bottom
+/// edge, or 12pt above the keyboard.
+fn bottom_padding(keyboard: Pixels) -> Pixels {
+    if keyboard > px(0.) {
+        (keyboard + px(12.)).max(px(30.))
+    } else {
+        px(30.)
+    }
+}
+
+/// A tall sheet's height, clear of the status bar.
+fn tall_height(screen: Pixels, top_inset: Pixels) -> Pixels {
+    (screen * 0.92).min(screen - top_inset - px(12.))
 }
 
 #[derive(Default)]
@@ -91,6 +117,27 @@ impl Sheets {
             grabbed: Rc::default(),
         });
         cx.notify();
+    }
+
+    /// The height a fitted sheet's content can take before it scrolls:
+    /// the panel's cap less the grabber and the padding under the content,
+    /// which grows with the keyboard. A sheet with a long list gives the list
+    /// what is left after its own header and fields.
+    pub fn content_room(window: &Window) -> Pixels {
+        let insets = window.insets();
+        fitted_max_height(window.viewport_size().height, insets.effective().top)
+            - px(GRABBER_ROW)
+            - bottom_padding(insets.ime.bottom)
+    }
+
+    /// Skips the motion: sheets on their way down are gone, the rest at rest.
+    #[cfg(test)]
+    pub(crate) fn settle_for_tests(&mut self) {
+        let now = Instant::now();
+        self.layers.retain(|l| !l.leaving);
+        for layer in &mut self.layers {
+            layer.motion = Motion::new(1., 1., now);
+        }
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
@@ -144,12 +191,8 @@ impl Render for Sheets {
         }
         let p = cx.palette().clone();
         let screen = window.viewport_size().height;
-        let keyboard = window.insets().ime.bottom;
-        let bottom_padding = if keyboard > px(0.) {
-            (keyboard + px(12.)).max(px(30.))
-        } else {
-            px(30.)
-        };
+        let top_inset = window.insets().effective().top;
+        let padding = bottom_padding(window.insets().ime.bottom);
         let scrim = self
             .layers
             .iter()
@@ -187,11 +230,16 @@ impl Render for Sheets {
                     .left_0()
                     .right_0()
                     .bottom(-offset)
-                    .when(layer.shape == Shape::Tall, |panel| panel.h(screen * 0.92))
+                    .map(|panel| match layer.shape {
+                        Shape::Tall => panel.h(tall_height(screen, top_inset)),
+                        Shape::Fitted | Shape::Grouped => {
+                            panel.max_h(fitted_max_height(screen, top_inset))
+                        }
+                    })
                     .flex()
                     .flex_col()
                     // 30pt above the screen's bottom edge, or above the keyboard.
-                    .pb(bottom_padding)
+                    .pb(padding)
                     .rounded_t(px(34.))
                     .bg(if layer.shape == Shape::Grouped {
                         crate::ui::elevation::grouped_page(cx)
@@ -204,13 +252,21 @@ impl Render for Sheets {
                     .child(
                         div()
                             .w_full()
-                            .h(px(13.))
+                            .h(px(GRABBER_ROW))
                             .flex()
                             .justify_center()
                             .pt(px(6.))
                             .child(div().w(px(36.)).h(px(5.)).rounded(px(2.5)).bg(p.grabber)),
                     )
-                    .child(div().flex_1().min_h_0().child(layer.view.clone()))
+                    // Content taller than the panel scrolls under the grabber.
+                    .child(
+                        div()
+                            .id(("sheet-body", id))
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(layer.view.clone()),
+                    )
                     .child(
                         canvas(
                             move |bounds, _, _| {
@@ -368,6 +424,72 @@ mod tests {
         });
         pull(cx, top + px(90.), &[20., 200.]);
         sheets.read_with(cx, |sheets, _| assert!(sheets.is_presented()));
+    }
+
+    struct Tower;
+    impl Render for Tower {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().h(px(2400.)).child("fifty rows")
+        }
+    }
+
+    #[gpui::test]
+    fn a_sheet_taller_than_the_screen_stops_below_the_status_bar_and_still_closes(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{point, size, Modifiers};
+        let (sheets, cx) = sheets(cx);
+        cx.simulate_resize(size(px(402.), px(874.)));
+        let present = |cx: &mut VisualTestContext| {
+            sheets.update_in(cx, |sheets, window, cx| {
+                sheets.layers.clear();
+                sheets.present(cx.new(|_| Tower).into(), false, cx);
+                sheets.layers[0].motion = Motion::new(1., 1., Instant::now());
+                window.refresh();
+            });
+            cx.run_until_parked();
+            sheets.update_in(cx, |sheets, window, _| {
+                let screen = window.viewport_size().height;
+                let top_inset = window.insets().effective().top;
+                let height = sheets.layers[0]
+                    .height
+                    .get()
+                    .expect("the panel was laid out");
+                assert!(
+                    height <= fitted_max_height(screen, top_inset),
+                    "{height:?} fits the screen"
+                );
+                let top = screen - height;
+                assert!(top >= top_inset + px(16.), "the scrim shows above {top:?}");
+                top
+            })
+        };
+
+        present(cx);
+        cx.simulate_click(point(px(80.), px(12.)), Modifiers::default());
+        sheets.read_with(cx, |sheets, _| assert!(!sheets.is_presented()));
+
+        let top = present(cx);
+        let start_position = point(px(80.), top + px(6.));
+        let touch = |phase, by: f32| TouchDragEvent {
+            phase,
+            start_position,
+            position: point(px(80.), top + px(6. + by)),
+        };
+        cx.simulate_event(touch(TouchPhase::Started, 0.));
+        cx.simulate_event(touch(TouchPhase::Moved, DISMISS_DISTANCE + 20.));
+        cx.simulate_event(touch(TouchPhase::Ended, DISMISS_DISTANCE + 20.));
+        sheets.read_with(cx, |sheets, _| assert!(!sheets.is_presented()));
+    }
+
+    #[test]
+    fn a_tall_sheet_and_the_cap_of_a_fitted_one_leave_the_status_bar_uncovered() {
+        let (screen, top) = (px(874.), px(62.));
+        assert_eq!(fitted_max_height(screen, top), screen * 0.88);
+        assert_eq!(fitted_max_height(screen, px(120.)), screen - px(136.));
+        assert_eq!(fitted_max_height(px(200.), px(62.)), px(180.));
+        assert_eq!(tall_height(screen, top), screen - top - px(12.));
+        assert_eq!(tall_height(screen, px(0.)), screen * 0.92);
     }
 
     #[gpui::test]

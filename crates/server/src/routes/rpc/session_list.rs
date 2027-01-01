@@ -30,28 +30,32 @@ async fn query_sessions(
 }
 
 fn query_from_params(params: &HashMap<String, String>) -> Result<SessionQuery, ApiError> {
-    let ids = params
-        .get("ids")
-        .map(|raw| uuids("ids", raw))
-        .transpose()?
-        .unwrap_or_default();
-    if ids.len() > SessionQuery::MAX_LIMIT {
-        return Err(bad(format!(
-            "ids names at most {} sessions",
-            SessionQuery::MAX_LIMIT
-        )));
-    }
+    let bounded_ids = |name: &str, kind: &str| {
+        let ids = params
+            .get(name)
+            .map(|raw| uuids(name, raw))
+            .transpose()?
+            .unwrap_or_default();
+        if ids.len() > SessionQuery::MAX_LIMIT {
+            return Err(bad(format!(
+                "{name} names at most {} {kind}",
+                SessionQuery::MAX_LIMIT
+            )));
+        }
+        Ok(ids)
+    };
     Ok(SessionQuery {
         project_id: params
             .get("project_id")
             .map(|raw| uuid("project_id", raw))
             .transpose()?,
+        project_ids: bounded_ids("project_ids", "projects")?,
         archived: flag(params, "archived")?,
         text: params
             .get("q")
             .map(|text| text.trim().to_string())
             .filter(|text| !text.is_empty()),
-        ids,
+        ids: bounded_ids("ids", "sessions")?,
         sort: sort(params)?,
         offset: number(params, "offset", 0, usize::MAX)?,
         limit: number(
@@ -225,6 +229,7 @@ mod tests {
             query,
             SessionQuery {
                 project_id: Some(project),
+                project_ids: vec![],
                 archived: true,
                 text: Some("login".into()),
                 ids: vec![id],
@@ -243,5 +248,32 @@ mod tests {
             query_from_params(&params(&[("archived", "yes")])),
             Err(ApiError::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn archive_queries_accept_multiple_projects_and_bound_the_id_list() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let query = query_from_params(&params(&[
+            ("project_ids", &format!("{a},{b}")),
+            ("archived", "true"),
+            ("q", " login "),
+            ("offset", "10"),
+            ("limit", "5"),
+        ]))
+        .unwrap();
+        assert_eq!(query.project_id, None);
+        assert_eq!(query.project_ids, [a, b]);
+        assert!(query.archived);
+        assert_eq!(query.text.as_deref(), Some("login"));
+        assert_eq!((query.offset, query.limit), (10, 5));
+
+        let full = vec![a.to_string(); SessionQuery::MAX_LIMIT].join(",");
+        assert!(query_from_params(&params(&[("project_ids", &full)])).is_ok());
+        for raw in [format!("{a},invalid"), format!("{full},{b}")] {
+            assert!(matches!(
+                query_from_params(&params(&[("project_ids", &raw)])),
+                Err(ApiError::BadRequest(message)) if message.contains("project_ids")
+            ));
+        }
     }
 }

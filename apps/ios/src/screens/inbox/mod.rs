@@ -22,7 +22,7 @@ use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
 use crate::ui::agent_logo::agent_logo_or_fallback;
 use crate::ui::long_press::long_press_target;
 use crate::ui::menu::{self, MenuChoice};
-use crate::ui::{glyphs, icon, sheet_header};
+use crate::ui::{glyphs, icon, sheet_header, tab_header};
 use answer_sheet::AnswerSheet;
 use chrono::{DateTime, Local};
 use gpui::{
@@ -123,35 +123,26 @@ impl InboxScreen {
         );
     }
 
-    /// The bar over the table: its menu, as the title scrolls with the rows.
-    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The tab's one-line header: the title, then its menu.
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
-        div()
-            .w_full()
-            .h(px(48.))
-            .px(px(16.))
+        let menu = div()
+            .id("inbox-menu")
+            .debug_selector(|| "inbox-menu".into())
+            .size(px(44.))
             .flex()
-            .flex_none()
             .items_center()
-            .justify_end()
-            .child(
-                div()
-                    .id("inbox-menu")
-                    .size(px(40.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(20.))
-                    .bg(p.bg)
-                    .active(|s| s.opacity(0.7))
-                    .child(icon("ellipsis", 19., p.fg))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let sheets = this.workspace.read(cx).shell.sheets.clone();
-                        let workspace = this.workspace.downgrade();
-                        let view = cx.new(|_| InboxMenu { workspace }).into();
-                        sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
-                    })),
-            )
+            .justify_center()
+            .rounded(px(22.))
+            .active(|s| s.bg(p.pressed))
+            .child(icon("ellipsis", 19., p.fg))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let sheets = this.workspace.read(cx).shell.sheets.clone();
+                let workspace = this.workspace.downgrade();
+                let view = cx.new(|_| InboxMenu { workspace }).into();
+                sheets.update(cx, |sheets, cx| sheets.present(view, false, cx));
+            }));
+        tab_header("Inbox", Some(menu.into_any_element()), cx)
     }
 
     /// A waiting session: who asks, the time left, the question and its answers.
@@ -728,23 +719,16 @@ impl Render for InboxScreen {
             .map(|(n, (item, session))| self.unread_row(item, session, n == 0, cx))
             .collect();
         let is_empty = waiting.is_empty() && unread.is_empty();
-        let title = div()
-            .px(px(20.))
-            .pt(px(4.))
-            .pb(px(16.))
-            .text_style(TextStyle::new(32.).weight(700.))
-            .text_color(p.fg)
-            .child("Inbox");
         let bottom = covered_bottom(&window.insets());
         div()
             .size_full()
             .flex()
             .flex_col()
             .bg(crate::ui::elevation::grouped_page(cx))
-            .child(self.top_bar(cx))
+            .child(self.header(cx))
             .map(|screen| {
                 if is_empty {
-                    return screen.child(title).child(self.empty_state(&p)).pb(bottom);
+                    return screen.child(self.empty_state(&p)).pb(bottom);
                 }
                 screen.child(
                     div()
@@ -754,8 +738,8 @@ impl Render for InboxScreen {
                         .overflow_y_scroll()
                         // The last rows scroll clear of the tab bar.
                         .mb(bottom)
+                        .pt(px(8.))
                         .pb(px(24.))
-                        .child(title)
                         .when(!waiting.is_empty(), |table| {
                             table.child(group(
                                 format!("Needs you · {}", waiting.len()),

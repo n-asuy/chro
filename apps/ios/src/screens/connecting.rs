@@ -1,13 +1,12 @@
 //! What stands in for the workspace's content until the desktop answers: the
 //! app's mark at launch, a tab's outline while connecting, and why the
 //! desktop may not be answering once it has been silent for a while.
-use crate::screens::sessions::list::page_title;
 use crate::services::connection::Attempt;
 use crate::shell::tabs::covered_bottom;
 use crate::shell::Tab;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::elevation::control_fill;
-use crate::ui::{glyphs, icon};
+use crate::ui::{glyphs, icon, tab_header};
 use gpui::{
     div, prelude::*, px, svg, Animation, AnimationExt, AnyElement, App, ClickEvent, Hsla,
     IntoElement, SharedString, Transformation, Window,
@@ -59,30 +58,28 @@ pub fn connecting_label(style: TextStyle, ring: f32, gap: f32, color: Hsla) -> i
         .child("Connecting…")
 }
 
-/// The row above a tab's large title, in place of its tools.
-pub fn connecting_bar(cx: &App) -> impl IntoElement {
+/// `Connecting…` at the trailing end of a root tab's header, in place of
+/// its tools.
+pub fn connecting_trailing(cx: &App) -> AnyElement {
     div()
-        .h(px(44.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
+        .px(px(10.))
         .child(connecting_label(
-            TextStyle::new(14.).weight(600.),
-            14.,
-            6.,
+            TextStyle::new(13.).weight(600.),
+            13.,
+            5.,
             cx.palette().t300,
         ))
+        .into_any_element()
 }
 
-/// A tab under its title with `Connecting…` above it.
+/// A tab under its one-line header, `Connecting…` at the header's end.
 fn page(tab: Tab, body: AnyElement, window: &Window, cx: &App) -> gpui::Div {
     div()
         .size_full()
         .flex()
         .flex_col()
         .bg(cx.palette().bg)
-        .child(connecting_bar(cx))
+        .child(tab_header(tab.title(), Some(connecting_trailing(cx)), cx))
         .child(
             div()
                 .id("connecting-page")
@@ -91,7 +88,6 @@ fn page(tab: Tab, body: AnyElement, window: &Window, cx: &App) -> gpui::Div {
                 .overflow_y_scroll()
                 .px(px(8.))
                 .pb(covered_bottom(&window.insets()) + px(24.))
-                .child(page_title(tab.title(), cx))
                 .child(body),
         )
 }

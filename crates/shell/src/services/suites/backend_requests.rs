@@ -540,6 +540,7 @@ fn archive_and_session_list_requests_match_the_native_client() {
         ));
         same_wire!(|c| c.session_list(&server_contract::SessionListQuery {
             project_id: Some(project()),
+            project_ids: None,
             archived: true,
             q: Some("fix \"login\" & retry".into()),
             ids: None,

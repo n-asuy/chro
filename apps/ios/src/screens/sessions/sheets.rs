@@ -6,11 +6,13 @@ use super::list::tool_button;
 use super::removal::text as removal_text;
 use super::store::{self, Workspace};
 use crate::services::projects::{ProjectBadgeColor, ProjectSummary};
-use crate::services::sessions::{ArchivedSession, ContinuationCheckout, SessionSummary};
+use crate::services::sessions::{
+    ArchivedSession, ContinuationCheckout, ProjectScope, SessionSummary,
+};
 use crate::services::ui_state::{
     ChatOrder, PullRequestFilter, SessionGroupMode, SessionSortMode, ShowOption, StatusFilter,
 };
-use crate::shell::{FolderPickerContext, Route};
+use crate::shell::{FolderPickerContext, Route, Sheets};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
 use crate::ui::menu::{self, MenuChoice, MenuRow};
@@ -81,19 +83,74 @@ impl Render for SortSheet {
     }
 }
 
-/// Where New chat starts: the open projects, the chosen one checked, then a
-/// chat outside any project.
+/// The height of [`sheet_header`] with its padding.
+const SHEET_HEADER_HEIGHT: f32 = 52.;
+/// The height of [`filter_field`]'s row.
+const FILTER_ROW_HEIGHT: f32 = 52.;
+/// A project list this long gets a filter field.
+pub(super) const PROJECT_FILTER_FROM: usize = 5;
+
+/// The tallest a sheet's scrolling list grows after the sheet's header and
+/// `fields` above it, so the header, the fields and the grabber stay on
+/// screen with the keyboard up.
+pub(super) fn list_max_height(window: &Window, fields: usize) -> gpui::Pixels {
+    let chrome = px(SHEET_HEADER_HEIGHT + FILTER_ROW_HEIGHT * fields as f32);
+    (Sheets::content_room(window) - chrome)
+        .min(px(420.))
+        .max(px(120.))
+}
+
+/// The bare input of a project filter. It waits for a tap before it takes
+/// focus, so opening the sheet does not raise the keyboard.
+pub(super) fn project_filter_input(cx: &mut App) -> Entity<TextInput> {
+    let input = TextInput::build(cx, "Filter projects…");
+    input.update(cx, |input, _| input.set_bare(true));
+    input
+}
+
+/// The filter's row under a sheet's header.
+pub(super) fn filter_field(input: &Entity<TextInput>, cx: &App) -> gpui::Div {
+    div()
+        .debug_selector(|| "sheet-filter".into())
+        .flex_none()
+        .px(px(10.))
+        .pt(px(2.))
+        .pb(px(6.))
+        .child(menu::search_field(input, cx))
+}
+
+/// What the filter holds, trimmed and lowercased for matching.
+pub(super) fn filter_needle(input: &Entity<TextInput>, cx: &App) -> String {
+    input.read(cx).content().trim().to_lowercase()
+}
+
+/// Whether `label` (a project's name or path, or a fixed choice such as
+/// "No project") matches the lowercased `needle`; an empty needle matches all.
+pub(super) fn filter_matches(label: &str, needle: &str) -> bool {
+    needle.is_empty() || label.to_lowercase().contains(needle)
+}
+
+pub(super) fn project_matches(project: &ProjectSummary, needle: &str) -> bool {
+    filter_matches(&project.name, needle) || filter_matches(&project.path, needle)
+}
+
+/// Where New chat starts: a chat outside any project first, then the open
+/// projects, the chosen one checked. A long list is filtered and scrolls
+/// under the fixed header.
 pub struct NewChatProjectSheet {
     workspace: WeakEntity<Workspace>,
+    input: Entity<TextInput>,
 }
 
 impl NewChatProjectSheet {
     pub fn view(workspace: WeakEntity<Workspace>, cx: &mut App) -> AnyView {
+        let input = project_filter_input(cx);
         cx.new(|cx| {
             if let Some(entity) = workspace.upgrade() {
                 cx.observe(&entity, |_, _, cx| cx.notify()).detach();
             }
-            Self { workspace }
+            cx.observe(&input, |_, _, cx| cx.notify()).detach();
+            Self { workspace, input }
         })
         .into()
     }
@@ -107,7 +164,7 @@ impl NewChatProjectSheet {
 }
 
 impl Render for NewChatProjectSheet {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(workspace) = self.workspace.upgrade() else {
             return div();
         };
@@ -120,33 +177,71 @@ impl Render for NewChatProjectSheet {
                     .map(|project| project.id.clone()),
             )
         };
-        let rows: Vec<AnyElement> = projects
+        let filtered = projects.len() >= PROJECT_FILTER_FROM;
+        let needle = if filtered {
+            filter_needle(&self.input, cx)
+        } else {
+            String::new()
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        if filter_matches("No project", &needle) {
+            rows.push(
+                div()
+                    .debug_selector(|| "new-chat-project-none".into())
+                    .child(
+                        MenuChoice::new("new-chat-project-none", "No project")
+                            .icon("message-square")
+                            .checked(chosen.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| this.choose(None, cx))),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let matching: Vec<ProjectSummary> = projects
             .into_iter()
-            .map(|project| {
-                let checked = chosen.as_deref() == Some(project.id.as_str());
-                let id = project.id.clone();
-                MenuChoice::new(
-                    ElementId::Name(format!("new-chat-project-{}", project.id).into()),
-                    project.name,
-                )
-                .icon("folder")
-                .checked(checked)
-                .on_click(cx.listener(move |this, _, _, cx| this.choose(Some(id.clone()), cx)))
-                .into_any_element()
-            })
-            .chain([MenuChoice::new("new-chat-project-none", "No project")
-                .icon("message-square")
-                .checked(chosen.is_none())
-                .on_click(cx.listener(|this, _, _, cx| this.choose(None, cx)))
-                .into_any_element()])
+            .filter(|project| project_matches(project, &needle))
             .collect();
+        if matching.is_empty() && !needle.is_empty() {
+            rows.push(menu::hint("No matching projects", cx).into_any_element());
+        }
+        rows.extend(matching.into_iter().map(|project| {
+            let checked = chosen.as_deref() == Some(project.id.as_str());
+            let name = format!("new-chat-project-{}", project.id);
+            let id = project.id.clone();
+            div()
+                .debug_selector({
+                    let name = name.clone();
+                    move || name
+                })
+                .child(
+                    MenuChoice::new(ElementId::Name(name.into()), project.name)
+                        .icon("folder")
+                        .checked(checked)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.choose(Some(id.clone()), cx)),
+                        ),
+                )
+                .into_any_element()
+        }));
         let close = cx.listener(|this, _, _, cx| dismiss(&this.workspace, cx));
+        // Eight full menu rows and the menu's top and bottom padding. At
+        // the scroll limit the first visible row stays clear of the filter.
+        let eight_rows = px(4. + 8. * 48. + 8.);
+        let list_height = list_max_height(window, usize::from(filtered)).min(eight_rows);
         div()
             .line_height(gpui::relative(NATURAL_LINE_HEIGHT))
             .flex()
             .flex_col()
             .child(sheet_header("New chat in", close, cx))
-            .child(menu::menu(rows))
+            .when(filtered, |sheet| sheet.child(filter_field(&self.input, cx)))
+            .child(
+                div()
+                    .id("new-chat-project-list")
+                    .debug_selector(|| "new-chat-project-list".into())
+                    .max_h(list_height)
+                    .overflow_y_scroll()
+                    .child(menu::menu(rows)),
+            )
     }
 }
 
@@ -273,11 +368,21 @@ impl Render for OpenProjectSheet {
     }
 }
 
-/// A project's archived sessions, searchable, each with Restore and Delete.
-/// The host searches and sends them a page at a time; the next page loads at the end.
+/// Whose archive an Archive sheet lists.
+#[derive(Clone, Debug)]
+enum ArchiveOwner {
+    Everyone,
+    Project(String),
+    /// The Chats section: whichever General projects the workspace knows when it loads.
+    Chats,
+}
+
+/// Archived sessions of a project, of the Chats section or of every project,
+/// searchable, each with Restore and Delete. The host searches and sends
+/// them a page at a time; the next page loads at the end.
 pub struct ArchiveSheet {
     workspace: WeakEntity<Workspace>,
-    project_id: Option<String>,
+    owner: ArchiveOwner,
     input: Entity<TextInput>,
     query: String,
     archived: Vec<ArchivedSession>,
@@ -289,12 +394,32 @@ pub struct ArchiveSheet {
 
 impl ArchiveSheet {
     pub fn view(workspace: WeakEntity<Workspace>, project_id: String, cx: &mut App) -> AnyView {
-        Self::search(workspace, Some(project_id), String::new(), cx)
+        Self::build(
+            workspace,
+            ArchiveOwner::Project(project_id),
+            String::new(),
+            cx,
+        )
+    }
+
+    /// The archive of the Chats section's sessions.
+    pub fn chats(workspace: WeakEntity<Workspace>, cx: &mut App) -> AnyView {
+        Self::build(workspace, ArchiveOwner::Chats, String::new(), cx)
     }
 
     pub(super) fn search(
         workspace: WeakEntity<Workspace>,
         project_id: Option<String>,
+        query: String,
+        cx: &mut App,
+    ) -> AnyView {
+        let owner = project_id.map_or(ArchiveOwner::Everyone, ArchiveOwner::Project);
+        Self::build(workspace, owner, query, cx)
+    }
+
+    fn build(
+        workspace: WeakEntity<Workspace>,
+        owner: ArchiveOwner,
         query: String,
         cx: &mut App,
     ) -> AnyView {
@@ -318,7 +443,7 @@ impl ArchiveSheet {
             }
             let mut sheet = Self {
                 workspace,
-                project_id,
+                owner,
                 input,
                 query,
                 archived: Vec::new(),
@@ -332,20 +457,33 @@ impl ArchiveSheet {
         .into()
     }
 
+    /// The projects the sheet covers now; None for every project.
+    fn project_ids(&self, workspace: &Workspace) -> Option<Vec<String>> {
+        match &self.owner {
+            ArchiveOwner::Everyone => None,
+            ArchiveOwner::Project(id) => Some(vec![id.clone()]),
+            ArchiveOwner::Chats => Some(workspace.scratch_project_ids()),
+        }
+    }
+
     /// The first page for the query; `settle` waits for the typing to stop.
     fn load(&mut self, settle: bool, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let sessions = workspace.read(cx).services.sessions.clone();
-        let (project, query) = (self.project_id.clone(), self.query.clone());
+        let workspace = workspace.read(cx);
+        let sessions = workspace.services.sessions.clone();
+        let (projects, query) = (self.project_ids(workspace), self.query.clone());
         self.load = Some(cx.spawn(async move |this, cx| {
             if settle && !query.is_empty() {
                 cx.background_executor()
                     .timer(Duration::from_millis(150))
                     .await;
             }
-            let Ok(page) = sessions.archived(project.as_deref(), &query, 0).await else {
+            let scope = projects
+                .as_deref()
+                .map_or(ProjectScope::Every, ProjectScope::Only);
+            let Ok(page) = sessions.archived(scope, &query, 0).await else {
                 return;
             };
             this.update(cx, |this, cx| {
@@ -364,14 +502,18 @@ impl ArchiveSheet {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
-        let sessions = workspace.read(cx).services.sessions.clone();
-        let (project, query, offset) = (
-            self.project_id.clone(),
+        let workspace = workspace.read(cx);
+        let sessions = workspace.services.sessions.clone();
+        let (projects, query, offset) = (
+            self.project_ids(workspace),
             self.query.clone(),
             self.archived.len(),
         );
         self.paging = Some(cx.spawn(async move |this, cx| {
-            let page = sessions.archived(project.as_deref(), &query, offset).await;
+            let scope = projects
+                .as_deref()
+                .map_or(ProjectScope::Every, ProjectScope::Only);
+            let page = sessions.archived(scope, &query, offset).await;
             this.update(cx, |this, cx| {
                 this.paging = None;
                 if let Ok(page) = page {
@@ -404,7 +546,7 @@ impl ArchiveSheet {
 }
 
 impl Render for ArchiveSheet {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let deleting: Vec<bool> = self
             .archived
@@ -426,6 +568,7 @@ impl Render for ArchiveSheet {
         if shown.is_empty() {
             rows.push(
                 div()
+                    .debug_selector(|| "archive-empty".into())
                     .w_full()
                     .py(px(14.))
                     .flex()
@@ -520,17 +663,11 @@ impl Render for ArchiveSheet {
             .flex()
             .flex_col()
             .child(sheet_header("Archive", close, cx))
-            .child(
-                div()
-                    .px(px(10.))
-                    .pt(px(4.))
-                    .pb(px(6.))
-                    .child(menu::search_field(&self.input, cx)),
-            )
+            .child(filter_field(&self.input, cx))
             .child(
                 div()
                     .id("archive-rows")
-                    .max_h(px(420.))
+                    .max_h(list_max_height(window, 1))
                     .overflow_y_scroll()
                     .child(menu::menu(rows)),
             )
@@ -1319,5 +1456,390 @@ impl Render for CustomizeSheet {
                     .child(menu::menu(rows))
             }
         }
+    }
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::services::sessions::tests::{archive_desk, archived_task};
+    use crate::services::Client;
+    use crate::shell::{Shell, Toasts};
+    use gpui::{point, size, Modifiers, TestAppContext, VisualTestContext};
+    use mobile_link::client::testing::FakeDesk;
+
+    pub(in crate::screens::sessions) struct Host {
+        pub sheets: Entity<Sheets>,
+        pub workspace: Entity<Workspace>,
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().relative().size_full().child(self.sheets.clone())
+        }
+    }
+
+    pub(in crate::screens::sessions) fn project(name: &str) -> ProjectSummary {
+        ProjectSummary {
+            id: name.into(),
+            name: name.into(),
+            path: format!("/Users/me/work/{name}"),
+            is_git_repository: true,
+            badge_color: None,
+        }
+    }
+
+    /// Twenty-four open projects, as many as the phone showed running off
+    /// the top of the screen, with `kiyone` among them.
+    fn many_projects() -> Vec<ProjectSummary> {
+        (0..23)
+            .map(|i| project(&format!("project-{i:02}")))
+            .chain([project("kiyone")])
+            .collect()
+    }
+
+    /// A window with the sheets over a workspace holding `projects`. Keep
+    /// the runtime alive for the test: the link runs on it.
+    pub(in crate::screens::sessions) fn open(
+        cx: &mut TestAppContext,
+        projects: Vec<ProjectSummary>,
+    ) -> (
+        Entity<Host>,
+        &mut VisualTestContext,
+        tokio::runtime::Runtime,
+    ) {
+        let (host, cx, runtime, _) = open_with(cx, projects, |_| {});
+        (host, cx, runtime)
+    }
+
+    /// `open` over a desk that `answer` sets up, returned to read what it received.
+    fn open_with(
+        cx: &mut TestAppContext,
+        projects: Vec<ProjectSummary>,
+        answer: impl FnOnce(&FakeDesk),
+    ) -> (
+        Entity<Host>,
+        &mut VisualTestContext,
+        tokio::runtime::Runtime,
+        FakeDesk,
+    ) {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            crate::theme::Theme::install_for_tests(cx);
+            fluid_ui::init(fluid_ui::Appearance::Light, false, cx);
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        let desk = FakeDesk::new();
+        answer(&desk);
+        let client = {
+            let _entered = runtime.enter();
+            let link = desk.link(&desk.offer().device_token);
+            link.start();
+            Client::new(link, runtime.handle().clone())
+        };
+        let (host, cx) = cx.add_window_view(move |_, cx| {
+            let shell = Shell {
+                sheets: cx.new(|_| Sheets::new(None)),
+                toasts: cx.new(|_| Toasts::default()),
+            };
+            let sheets = shell.sheets.clone();
+            let workspace = cx.new(|cx| {
+                let mut w = Workspace::new(client, shell, cx);
+                w.install_list_fixture(projects, Vec::new());
+                w
+            });
+            Host { sheets, workspace }
+        });
+        cx.simulate_resize(size(px(402.), px(874.)));
+        (host, cx, runtime, desk)
+    }
+
+    /// Runs the window until `done` holds; the link answers on its own thread.
+    pub(in crate::screens::sessions) fn until(
+        cx: &mut VisualTestContext,
+        what: &str,
+        done: impl Fn(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done(cx) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never happened: {what}"
+            );
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Presents the sheet at rest and returns it.
+    fn present_new_chat_sheet(
+        host: &Entity<Host>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<NewChatProjectSheet> {
+        let sheet = host.update_in(cx, |host, window, cx| {
+            let view = NewChatProjectSheet::view(host.workspace.downgrade(), cx);
+            let sheet = view.clone().downcast::<NewChatProjectSheet>().unwrap();
+            host.sheets.update(cx, |sheets, cx| {
+                sheets.present(view, false, cx);
+                sheets.settle_for_tests();
+            });
+            window.refresh();
+            sheet
+        });
+        redraw(cx);
+        sheet
+    }
+
+    fn redraw(cx: &mut VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    fn presented(host: &Entity<Host>, cx: &mut VisualTestContext) -> bool {
+        host.read_with(cx, |host, cx| host.sheets.read(cx).is_presented())
+    }
+
+    fn chosen(host: &Entity<Host>, cx: &mut VisualTestContext) -> Option<String> {
+        host.read_with(cx, |host, cx| {
+            host.workspace
+                .read(cx)
+                .new_chat_project()
+                .map(|p| p.id.clone())
+        })
+    }
+
+    #[test]
+    fn the_filter_matches_a_project_by_name_or_path_ignoring_case() {
+        let kiyone = project("kiyone");
+        assert!(project_matches(&kiyone, ""));
+        assert!(project_matches(&kiyone, "kiy"));
+        assert!(project_matches(&kiyone, "/work/"));
+        assert!(!project_matches(&kiyone, "vorpal"));
+        assert!(filter_matches("No project", "no p"));
+        assert!(!filter_matches("No project", "kiy"));
+    }
+
+    #[gpui::test]
+    fn many_projects_fit_the_screen_lead_with_no_project_and_filter_without_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        let (host, cx, _runtime) = open(cx, many_projects());
+        let sheet = present_new_chat_sheet(&host, cx);
+        assert!(
+            cx.debug_bounds("sheet-filter").is_some(),
+            "a long list is filtered"
+        );
+
+        // The list scrolls inside a sheet that stops below the top of the screen.
+        let list = cx.debug_bounds("new-chat-project-list").expect("the list");
+        assert_eq!(list.size.height, px(396.));
+        assert!(list.bottom() <= px(874.));
+        let none = cx
+            .debug_bounds("new-chat-project-none")
+            .expect("No project");
+        let first = cx
+            .debug_bounds("new-chat-project-project-00")
+            .expect("the first project");
+        assert!(none.top() >= list.top() && none.bottom() <= list.bottom());
+        assert!(none.bottom() <= first.top(), "No project leads the list");
+        let eighth = cx.debug_bounds("new-chat-project-project-06").unwrap();
+        assert_eq!(eighth.bottom() + px(8.), list.bottom());
+        assert!(
+            cx.debug_bounds("new-chat-project-kiyone")
+                .is_none_or(|kiyone| kiyone.top() >= list.bottom()),
+            "the end of the list waits below the fold"
+        );
+
+        // Opening the sheet leaves the keyboard down.
+        let input = sheet.read_with(cx, |sheet, _| sheet.input.clone());
+        let focused = cx.update(|window, cx| input.read(cx).focus_handle().is_focused(window));
+        assert!(!focused, "the filter waits for a tap");
+
+        input.update(cx, |input, cx| input.set_content("KIY", cx));
+        redraw(cx);
+        assert!(cx.debug_bounds("new-chat-project-kiyone").is_some());
+        assert!(cx.debug_bounds("new-chat-project-project-00").is_none());
+        assert!(cx.debug_bounds("new-chat-project-none").is_none());
+
+        let kiyone = cx.debug_bounds("new-chat-project-kiyone").unwrap();
+        cx.simulate_click(kiyone.center(), Modifiers::default());
+        assert_eq!(chosen(&host, cx).as_deref(), Some("kiyone"));
+        assert!(!presented(&host, cx));
+    }
+
+    #[gpui::test]
+    fn no_project_is_one_tap_away_however_many_projects_are_open(cx: &mut TestAppContext) {
+        let (host, cx, _runtime) = open(cx, many_projects());
+        host.update(cx, |host, cx| {
+            host.workspace.update(cx, |w, cx| {
+                w.set_new_chat_project(Some("kiyone".into()), cx)
+            })
+        });
+        present_new_chat_sheet(&host, cx);
+        let none = cx.debug_bounds("new-chat-project-none").unwrap();
+        cx.simulate_click(none.center(), Modifiers::default());
+        assert_eq!(chosen(&host, cx), None);
+        assert!(!presented(&host, cx));
+
+        // And the scrim above the sheet closes it without choosing.
+        present_new_chat_sheet(&host, cx);
+        cx.simulate_click(point(px(80.), px(12.)), Modifiers::default());
+        assert!(!presented(&host, cx));
+    }
+
+    #[gpui::test]
+    fn a_short_project_list_has_no_filter(cx: &mut TestAppContext) {
+        let (host, cx, _runtime) = open(cx, vec![project("app"), project("web")]);
+        present_new_chat_sheet(&host, cx);
+        assert!(cx.debug_bounds("sheet-filter").is_none());
+        assert!(cx.debug_bounds("new-chat-project-app").is_some());
+        let app = cx.debug_bounds("new-chat-project-app").unwrap();
+        let none = cx.debug_bounds("new-chat-project-none").unwrap();
+        assert!(none.bottom() <= app.top(), "No project leads the list");
+        let sheet = host.read_with(cx, |host, _| host.sheets.clone());
+        assert!(sheet.read_with(cx, |sheets, _| sheets.is_presented()));
+    }
+
+    /// Presents the Chats archive over a windowed desk holding `tasks`, with
+    /// `generals` as the workspace's General projects.
+    fn present_chats_archive<'a>(
+        cx: &'a mut TestAppContext,
+        generals: &[(&str, usize)],
+        tasks: Vec<serde_json::Value>,
+    ) -> (
+        Entity<ArchiveSheet>,
+        &'a mut VisualTestContext,
+        tokio::runtime::Runtime,
+        FakeDesk,
+    ) {
+        let (host, cx, runtime, desk) =
+            open_with(cx, vec![project("shop")], |desk| archive_desk(desk, tasks));
+        until(cx, "the desk offers the session window", |_| {
+            !desk.received("subscribe").is_empty()
+        });
+        let sheet = host.update_in(cx, |host, window, cx| {
+            host.workspace
+                .update(cx, |w, _| w.install_chats_fixture(generals));
+            let view = ArchiveSheet::chats(host.workspace.downgrade(), cx);
+            let sheet = view.clone().downcast::<ArchiveSheet>().unwrap();
+            host.sheets.update(cx, |sheets, cx| {
+                sheets.present(view, false, cx);
+                sheets.settle_for_tests();
+            });
+            window.refresh();
+            sheet
+        });
+        redraw(cx);
+        (sheet, cx, runtime, desk)
+    }
+
+    fn listed(sheet: &Entity<ArchiveSheet>, cx: &mut VisualTestContext) -> Vec<String> {
+        sheet.read_with(cx, |sheet, _| {
+            sheet
+                .archived
+                .iter()
+                .map(|entry| entry.session.id.clone())
+                .collect()
+        })
+    }
+
+    /// The archive pages the desk was asked for.
+    pub(in crate::screens::sessions) fn archive_queries(desk: &FakeDesk) -> Vec<serde_json::Value> {
+        desk.received("request")
+            .iter()
+            .filter(|r| {
+                r.params["path"] == "/rpc/session-list" && r.params["query"]["archived"] == "true"
+            })
+            .map(|r| r.params["query"].clone())
+            .collect()
+    }
+
+    #[gpui::test]
+    fn the_chats_archive_lists_searches_and_restores_every_general_projects_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        let (sheet, cx, _runtime, desk) = present_chats_archive(
+            cx,
+            &[("general", 1), ("general-old", 1)],
+            vec![
+                archived_task("chat", "general", "Trip plan", "2026-11-03T00:00:00Z"),
+                archived_task(
+                    "old-chat",
+                    "general-old",
+                    "Old notes",
+                    "2026-11-02T00:00:00Z",
+                ),
+                archived_task("work", "shop", "Checkout fix", "2026-11-04T00:00:00Z"),
+            ],
+        );
+        until(cx, "both General projects' sessions listed", |cx| {
+            listed(&sheet, cx).len() == 2
+        });
+        assert_eq!(listed(&sheet, cx), ["chat", "old-chat"]);
+        assert_eq!(
+            archive_queries(&desk)[0]["project_ids"],
+            "general,general-old"
+        );
+        redraw(cx);
+        assert!(cx.debug_bounds("archive-empty").is_none());
+
+        let input = sheet.read_with(cx, |sheet, _| sheet.input.clone());
+        input.update(cx, |input, cx| input.set_content("old", cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        until(cx, "the search narrowed the list", |cx| {
+            listed(&sheet, cx) == ["old-chat"]
+        });
+
+        input.update(cx, |input, cx| input.set_content("", cx));
+        until(cx, "the search cleared", |cx| listed(&sheet, cx).len() == 2);
+        sheet.update(cx, |sheet, cx| sheet.restore("old-chat".into(), cx));
+        until(cx, "the restored chat left the archive", |cx| {
+            listed(&sheet, cx) == ["chat"]
+        });
+        assert_eq!(sheet.read_with(cx, |sheet, _| sheet.total), 1);
+    }
+
+    #[gpui::test]
+    fn without_a_general_project_the_chats_archive_never_shows_a_projects_sessions(
+        cx: &mut TestAppContext,
+    ) {
+        let (sheet, cx, _runtime, desk) = present_chats_archive(
+            cx,
+            &[],
+            vec![archived_task(
+                "work",
+                "shop",
+                "Checkout fix",
+                "2026-11-04T00:00:00Z",
+            )],
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        redraw(cx);
+        assert!(listed(&sheet, cx).is_empty());
+        assert_eq!(sheet.read_with(cx, |sheet, _| sheet.total), 0);
+        assert!(
+            cx.debug_bounds("archive-empty").is_some(),
+            "No archived sessions"
+        );
+        assert!(
+            archive_queries(&desk).is_empty(),
+            "the host is not asked at all"
+        );
+
+        // Typing a query that matches the project's session still lists nothing.
+        let input = sheet.read_with(cx, |sheet, _| sheet.input.clone());
+        input.update(cx, |input, cx| input.set_content("checkout", cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(200));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        redraw(cx);
+        assert!(listed(&sheet, cx).is_empty());
+        assert!(cx.debug_bounds("archive-empty").is_some());
+        assert!(archive_queries(&desk).is_empty());
     }
 }

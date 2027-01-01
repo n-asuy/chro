@@ -526,10 +526,26 @@ exec sleep 30
     #[cfg(unix)]
     fn http_stand_in(directory: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt as _;
-        let script = directory.join("http-server.py");
+        // A framework python3 launcher can spawn the interpreter and wait.
+        // Resolve the running image in a short probe, then exec it directly
+        // so the HTTP listener is the very process we publish, kill and reap.
+        let script = directory.join("http-server.sh");
         std::fs::write(
             &script,
-            r#"#!/usr/bin/env python3
+            r#"#!/bin/sh
+set -e
+python=python3
+if [ "$(uname -s)" = Darwin ]; then
+    python=$(python3 -c '
+import ctypes, os
+path = ctypes.create_string_buffer(4096)
+size = ctypes.c_uint32(len(path))
+if ctypes.CDLL(None)._NSGetExecutablePath(path, ctypes.byref(size)):
+    raise RuntimeError("cannot resolve Python executable")
+print(os.fsdecode(path.value))
+')
+fi
+exec "$python" - "$@" <<'PYTHON'
 import http.server, json, os, sqlite3, sys
 database = sys.argv[sys.argv.index("--db-path") + 1]
 profile = os.path.dirname(database)
@@ -570,6 +586,7 @@ with open(os.path.join(profile, "runtime.json.partial"), "w") as file:
     json.dump(runtime, file)
 os.rename(os.path.join(profile, "runtime.json.partial"), os.path.join(profile, "runtime.json"))
 server.serve_forever()
+PYTHON
 "#,
         )
         .unwrap();
