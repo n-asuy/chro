@@ -6,6 +6,7 @@
 //! tree only hosts them.
 
 pub(crate) mod backend;
+pub(crate) mod dictation;
 mod operator_api;
 mod supervisor;
 

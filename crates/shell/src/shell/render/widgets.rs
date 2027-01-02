@@ -3,6 +3,7 @@ use gpui::{
     canvas, div, px, AnyElement, App, ClickEvent, Context, HighlightStyle, MouseMoveEvent,
     SharedString, StyledText, Window,
 };
+use ui_core::i18n::Locale;
 
 use super::titlebar;
 use crate::document_selection::DocumentParent as _;
@@ -574,8 +575,18 @@ pub(in crate::shell) fn file_truncated_banner(text: &'static str) -> AnyElement 
         .into_any_element()
 }
 
-pub(in crate::shell) fn large_text_safe_mode_banner(size: u64, prose: bool) -> AnyElement {
-    let disabled = if prose {
+pub(in crate::shell) fn large_text_safe_mode_banner(
+    locale: Locale,
+    size: u64,
+    prose: bool,
+) -> AnyElement {
+    let disabled = if locale == Locale::Ja {
+        if prose {
+            "リッチテキスト表示、構文の色分け、行の折り返し"
+        } else {
+            "構文の色分け、行の折り返し"
+        }
+    } else if prose {
         "Rich-text rendering, syntax highlighting, and line wrapping"
     } else {
         "Syntax highlighting and line wrapping"
@@ -587,10 +598,14 @@ pub(in crate::shell) fn large_text_safe_mode_banner(size: u64, prose: bool) -> A
         .bg(p::alpha(0xf59e0b, 0.1))
         .text_size(px(10.5))
         .text_color(p::warning())
-        .child(format!(
-            "Large text file ({}). {disabled} are disabled; editing remains available in plain-text mode.",
-            format_file_size(size)
-        ))
+        .child(if locale == Locale::Ja {
+            format!("ファイルが大きいため（{}）、{disabled}を無効にしました。プレーンテキストで編集できます。", format_file_size(size))
+        } else {
+            format!(
+                "Large text file ({}). {disabled} are disabled; editing remains available in plain-text mode.",
+                format_file_size(size)
+            )
+        })
         .into_any_element()
 }
 

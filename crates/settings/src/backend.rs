@@ -151,7 +151,7 @@ impl BackendSettings {
     }
 }
 
-fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp =
         tempfile::NamedTempFile::new_in(path.parent().context("missing settings directory")?)?;
     temp.write_all(bytes)?;

@@ -415,7 +415,10 @@ impl ChroShell {
             return self.resource_empty_state(
                 self.text(T::FileViewFile),
                 path,
-                "The file is not bound to an active workspace.",
+                self.ui_label(
+                    "The file is not bound to an active workspace.",
+                    "このファイルは開いているワークスペースに属していません。",
+                ),
             );
         };
         let header = |detail: String| {
@@ -556,7 +559,7 @@ impl ChroShell {
                         ))
                         .child(self.file_media_button(
                             "image-rotate",
-                            "Rotate",
+                            self.ui_label("Rotate", "回転"),
                             rotate_resource,
                             FileMediaAction::Rotate,
                             false,
@@ -614,12 +617,15 @@ impl ChroShell {
                             }
                         })
                         .when_some(fallback_url, |body, url| {
+                            let loading = self.ui_label("Loading image…", "画像を読み込み中…");
+                            let failed = self
+                                .ui_label("Failed to load image.", "画像を読み込めませんでした。");
                             body.child(
                                 crate::user_images::backend_img(url)
                                     .w(relative(transform.scale))
                                     .h(relative(transform.scale))
                                     .object_fit(ObjectFit::Contain)
-                                    .with_loading(|| {
+                                    .with_loading(move || {
                                         div()
                                             .flex()
                                             .items_center()
@@ -627,22 +633,22 @@ impl ChroShell {
                                             .text_size(px(11.0))
                                             .text_color(p::muted())
                                             .child(crate::icons::spinner(13.0, p::muted()))
-                                            .child("Loading image…")
+                                            .child(loading)
                                             .into_any_element()
                                     })
-                                    .with_fallback(|| {
+                                    .with_fallback(move || {
                                         div()
                                             .text_size(px(11.0))
                                             .text_color(p::error_text())
-                                            .child("Failed to load image.")
+                                            .child(failed)
                                             .into_any_element()
                                     }),
                             )
                         })
                         .when(missing_image, |body| {
-                            body.text_size(px(11.5))
-                                .text_color(p::muted())
-                                .child("Unable to load image.")
+                            body.text_size(px(11.5)).text_color(p::muted()).child(
+                                self.ui_label("Unable to load image.", "画像を読み込めません。"),
+                            )
                         }),
                 )
                 .child(
@@ -663,12 +669,13 @@ impl ChroShell {
                         })
                         .child(format!("{}°", transform.rotation_degrees))
                         .when_some(decode_error, |footer, error| {
-                            footer.child(
-                                div()
-                                    .truncate()
-                                    .text_color(p::warning())
-                                    .child(format!("Native transform unavailable: {error}")),
-                            )
+                            footer.child(div().truncate().text_color(p::warning()).child(
+                                if self.locale() == Locale::Ja {
+                                    format!("画像を変換できません（{error}）")
+                                } else {
+                                    format!("Native transform unavailable: {error}")
+                                },
+                            ))
                         }),
                 )
                 .into_any_element();
@@ -705,7 +712,10 @@ impl ChroShell {
                     .justify_center()
                     .text_size(px(11.5))
                     .text_color(p::error_text())
-                    .child("Unable to prepare Audio preview.")
+                    .child(self.ui_label(
+                        "Unable to prepare Audio preview.",
+                        "音声のプレビューを準備できませんでした。",
+                    ))
                     .into_any_element()
             };
             return div()
@@ -739,7 +749,11 @@ impl ChroShell {
         if is_pdf_path(path) || is_video_path(path) {
             let is_pdf = is_pdf_path(path);
             let zoom_policy = super::super::file_render_support::media_zoom_policy(path);
-            let kind = if is_pdf { "PDF" } else { "Video" };
+            let kind = if is_pdf {
+                "PDF"
+            } else {
+                self.ui_label("Video", "動画")
+            };
             let native_kind = if is_pdf {
                 ui_core::host::SurfaceKind::Pdf
             } else {
@@ -785,7 +799,11 @@ impl ChroShell {
                     .justify_center()
                     .text_size(px(11.5))
                     .text_color(p::error_text())
-                    .child(format!("Unable to prepare {kind} preview."))
+                    .child(if self.locale() == Locale::Ja {
+                        format!("{kind} のプレビューを準備できませんでした。")
+                    } else {
+                        format!("Unable to prepare {kind} preview.")
+                    })
                     .into_any_element()
             };
             return div()
@@ -849,7 +867,7 @@ impl ChroShell {
                         ))
                         .child(self.file_media_button(
                             "native-media-rotate",
-                            "Rotate",
+                            self.ui_label("Rotate", "回転"),
                             rotate_resource,
                             FileMediaAction::Rotate,
                             false,
@@ -910,7 +928,7 @@ impl ChroShell {
                 .text_size(px(11.5))
                 .text_color(p::muted())
                 .child(crate::icons::spinner(14.0, p::muted()))
-                .child("Loading file…")
+                .child(self.ui_label("Loading file…", "ファイルを読み込み中…"))
                 .into_any_element(),
             FileDocumentState::Failed(error) => {
                 let friendly = file_error_message_key(&error);
@@ -935,9 +953,12 @@ impl ChroShell {
                     .child(if let Some(key) = friendly {
                         self.text(key)
                     } else if unsupported {
-                        "Unsupported or binary file"
+                        self.ui_label(
+                            "Unsupported or binary file",
+                            "未対応の形式またはバイナリファイルです",
+                        )
                     } else {
-                        "Unable to open file"
+                        self.ui_label("Unable to open file", "ファイルを開けません")
                     })
                     .when(friendly.is_none(), |view| {
                         view.child(div().text_size(px(10.5)).child(error))
@@ -978,7 +999,7 @@ impl ChroShell {
                                     .on_click(cx.listener(move |shell, _event, _window, cx| {
                                         shell.open_file_externally(external.clone(), cx);
                                     }))
-                                    .child("Open externally"),
+                                    .child(self.ui_label("Open externally", "外部アプリで開く")),
                             )
                             .child(
                                 div()
@@ -1015,14 +1036,18 @@ impl ChroShell {
                                             copy_path.clone(),
                                         ));
                                     })
-                                    .child("Copy Path"),
+                                    .child(self.ui_label("Copy Path", "パスをコピー")),
                             ),
                     )
                     .into_any_element()
             }
             FileDocumentState::Ready(file) => {
                 let detail = if file.truncated {
-                    format!("{} · truncated", format_file_size(file.size))
+                    if self.locale() == Locale::Ja {
+                        format!("{} · 一部のみ表示", format_file_size(file.size))
+                    } else {
+                        format!("{} · truncated", format_file_size(file.size))
+                    }
                 } else {
                     format_file_size(file.size)
                 };
@@ -1324,6 +1349,7 @@ impl ChroShell {
                         ))
                         .when(code_view.show_safe_mode_notice, |view| {
                             view.child(large_text_safe_mode_banner(
+                                self.locale(),
                                 file.size,
                                 document_kind == editor_view::DocumentKind::Prose,
                             ))
@@ -1455,28 +1481,28 @@ impl ChroShell {
                                         ),
                                         self.file_editor_format_button(
                                             "file-format-link",
-                                            "Link",
+                                            self.ui_label("Link", "リンク"),
                                             resource.clone(),
                                             editor_view::MarkdownCommand::Link,
                                             cx,
                                         ),
                                         self.file_editor_format_button(
                                             "file-format-bullet",
-                                            "• List",
+                                            self.ui_label("• List", "• リスト"),
                                             resource.clone(),
                                             editor_view::MarkdownCommand::BulletList,
                                             cx,
                                         ),
                                         self.file_editor_format_button(
                                             "file-format-task",
-                                            "☐ Task",
+                                            self.ui_label("☐ Task", "☐ タスク"),
                                             resource.clone(),
                                             editor_view::MarkdownCommand::TaskList,
                                             cx,
                                         ),
                                         self.file_editor_format_button(
                                             "file-format-quote",
-                                            "Quote",
+                                            self.ui_label("Quote", "引用"),
                                             resource.clone(),
                                             editor_view::MarkdownCommand::Quote,
                                             cx,
@@ -1494,7 +1520,7 @@ impl ChroShell {
                                     .bg(p::error_bg())
                                     .text_size(px(11.0))
                                     .text_color(p::error_text())
-                                    .child(format!("Save failed: {error}. {SAVE_FAILURE_ADVICE}")),
+                                    .child(save_failure_message(self.locale(), &error)),
                             )
                         })
                         .when_some(html_preview, |view, (native_view, url, scale)| {

@@ -17,6 +17,37 @@ mod tests {
     }
 
     #[test]
+    fn remote_switch_announces_readiness_without_installing_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = dictation(dir.path());
+        let mut events = engine.subscribe();
+        let mut config = RemoteSttConfig {
+            url: "ssh://box:80".into(),
+            model: None,
+            api_key: Some("private-value".into()),
+        };
+        engine.set_remote(Some(config.clone())).unwrap();
+        let Event::Status(status) = events.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(status.model, ModelState::Installed);
+        assert_eq!(status.remote_url.as_deref(), Some("ssh://box:80"));
+        assert!(!serde_json::to_string(&status)
+            .unwrap()
+            .contains("private-value"));
+        assert_eq!(engine.local_model_state(), ModelState::Absent);
+        config.url = "broken".into();
+        assert!(engine.set_remote(Some(config)).is_err());
+        assert!(engine.is_remote());
+        engine.set_remote(None).unwrap();
+        assert_eq!(engine.status().model, ModelState::Absent);
+        assert!(serde_json::to_value(engine.status())
+            .unwrap()
+            .get("remoteUrl")
+            .is_none());
+    }
+
+    #[test]
     fn the_status_travels_in_the_renderers_spelling() {
         let dir = tempfile::tempdir().unwrap();
         let dictation = dictation(dir.path());

@@ -491,6 +491,16 @@ fn keys(screen: &SessionScreen) -> Vec<String> {
     screen.rows.iter().map(|r| r.key().to_owned()).collect()
 }
 
+// Facts and the cloud check arrive independently. A change in running
+// state starts another check on the next render, and submit waits for it.
+fn ready_to_submit(s: &SessionScreen) -> bool {
+    s.streamed.facts.is_some()
+        && s.cloud_read
+            .as_ref()
+            .is_some_and(|(running, _)| *running == s.streamed.is_running())
+        && !s.cloud_result.blocks_send()
+}
+
 #[gpui::test]
 fn the_screen_shows_a_running_turn_sends_follow_ups_and_answers_questions(cx: &mut TestAppContext) {
     let desk = Desk::new();
@@ -531,7 +541,9 @@ fn the_screen_shows_a_running_turn_sends_follow_ups_and_answers_questions(cx: &m
         assert!(matches!(&screen.rows[0], Row::Prompt { .. }));
         assert!(matches!(&screen.rows[2], Row::Steps { steps, .. } if steps.is_live));
     });
-    wait_for(cx, &screen, "the facts", |s| s.streamed.is_running());
+    wait_for(cx, &screen, "running turn ready for a follow-up", |s| {
+        s.streamed.is_running() && ready_to_submit(s)
+    });
 
     // A follow-up while the turn runs is queued with the composer's
     // runtime; the draft clears at once.
@@ -649,7 +661,7 @@ fn a_follow_up_to_a_finished_turn_shows_at_once_and_a_refusal_takes_it_back(
     wait_for(cx, &screen, "the history", |s| {
         s.streamed.history == History::Loaded && s.rows.len() == 3
     });
-    wait_for(cx, &screen, "the facts", |s| s.streamed.facts.is_some());
+    wait_for(cx, &screen, "ready for a follow-up", ready_to_submit);
 
     // No route answers the send: the turn shows until the refusal takes it back.
     screen.update_in(cx, |screen, window, cx| {
@@ -715,7 +727,7 @@ fn a_photo_uploads_when_picked_and_goes_with_the_next_turn_and_its_model(cx: &mu
         ),
     );
     desk.push(LOGS, json!({"id": "r1"}), json!({"finished": true}));
-    wait_for(cx, &screen, "the facts", |s| s.streamed.facts.is_some());
+    wait_for(cx, &screen, "ready for a follow-up", ready_to_submit);
 
     // A picked photo uploads at once; nothing is sent until it is up.
     screen.update(cx, |screen, cx| {
@@ -1433,8 +1445,8 @@ fn reopening_a_session_after_sending_or_while_running_keeps_live_progress_and_fo
         ]}]}),
     );
     desk.push(LOGS, json!({"id": "r1"}), json!({"finished": true}));
-    wait_for(cx, &screen, "initial turn and facts", |s| {
-        s.streamed.history == History::Loaded && s.streamed.facts.is_some() && s.rows.len() == 3
+    wait_for(cx, &screen, "initial turn ready for a follow-up", |s| {
+        s.streamed.history == History::Loaded && ready_to_submit(s) && s.rows.len() == 3
     });
 
     // Scroll away, send a follow-up, and immediately leave the screen before streams deliver r2.
@@ -1998,9 +2010,7 @@ fn sent_prompt_keeps_one_glide_and_streaming_preserves_the_reader(cx: &mut TestA
         envelope(session_view("idle")),
     );
     let (screen, cx) = open_screen(cx, &desk);
-    wait_for(cx, &screen, "connected session", |s| {
-        s.streamed.facts.is_some()
-    });
+    wait_for(cx, &screen, "ready for a follow-up", ready_to_submit);
     screen.update_in(cx, |s, window, cx| {
         assert!(!s.is_offline(cx));
         let mut value = SessionConversation::new(SESSION_ID);

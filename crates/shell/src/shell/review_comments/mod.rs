@@ -176,7 +176,7 @@ impl CommentAnchor {
         }
     }
 
-    /// The card's location: "行 60-62", or the old lines when the comment
+    /// The card's location: "60-62 行目", or the old lines when the comment
     /// covers only removed code.
     pub(super) fn location_label(&self, locale: Locale) -> String {
         let ja = locale == Locale::Ja;
@@ -186,8 +186,8 @@ impl CommentAnchor {
         let removed = self.new.is_none();
         let single = span.start == span.end;
         match (ja, removed, single) {
-            (true, false, _) => format!("行 {}", span.label()),
-            (true, true, _) => format!("旧 行 {}", span.label()),
+            (true, false, _) => format!("{} 行目", span.label()),
+            (true, true, _) => format!("変更前の {} 行目", span.label()),
             (false, false, true) => format!("Line {}", span.label()),
             (false, false, false) => format!("Lines {}", span.label()),
             (false, true, true) => format!("Old line {}", span.label()),
@@ -356,8 +356,8 @@ pub(super) fn review_message(locale: Locale, comments: &[ReviewComment]) -> Stri
     if ja {
         out.push_str(&format!("# レビューコメント {} 件\n\n", comments.len()));
         out.push_str(
-            "差分へのレビューコメントです。各コメントが指す箇所を修正してください。\
-             行番号の「新」は変更後、「旧」は変更前のファイルの行です。\n",
+            "差分に付いた各コメントを確認し、該当箇所を修正してください。\
+             「新」は変更後の行番号、「旧」は変更前の行番号です。\n",
         );
     } else {
         out.push_str(&format!("# Review comments ({})\n\n", comments.len()));
@@ -555,7 +555,10 @@ mod tests {
             .unwrap();
         let comment = drafts.get(scope(), id).unwrap();
         assert_eq!(comment.anchor.side(), DiffSide::Old);
-        assert_eq!(comment.anchor.location_label(Locale::Ja), "旧 行 60");
+        assert_eq!(
+            comment.anchor.location_label(Locale::Ja),
+            "変更前の 60 行目"
+        );
         assert_eq!(comment.anchor.location_label(Locale::En), "Old line 60");
         let lines = hunk();
         assert!(comment.anchor.ends_at(&lines[2]));
@@ -615,7 +618,7 @@ mod tests {
         assert_eq!(drafts.count_in(scope(), "src/book.rs"), 2);
         assert_eq!(drafts.file_count(scope()), 2);
         let comment = drafts.get(scope(), earlier).unwrap();
-        assert_eq!(comment.anchor.location_label(Locale::Ja), "行 60-62");
+        assert_eq!(comment.anchor.location_label(Locale::Ja), "60-62 行目");
         assert_eq!(comment.anchor.location_label(Locale::En), "Lines 60-62");
         assert_eq!(comment.short_location(), "book.rs:60-62");
         assert!(comment.anchor.ends_at(&lines[5]));
@@ -676,8 +679,8 @@ mod tests {
         assert_eq!(
             message,
             "# レビューコメント 2 件\n\n\
-             差分へのレビューコメントです。各コメントが指す箇所を修正してください。\
-             行番号の「新」は変更後、「旧」は変更前のファイルの行です。\n\
+             差分に付いた各コメントを確認し、該当箇所を修正してください。\
+             「新」は変更後の行番号、「旧」は変更前の行番号です。\n\
              \n## 1. `crates/booking/src/book.rs` 新 60-62・旧 60\n\n\
              ```diff\n\
              -        return Err(Error::Conflict(\"room is full\"));\n\

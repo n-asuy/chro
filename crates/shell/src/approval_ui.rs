@@ -396,10 +396,10 @@ impl ExternalWrite {
     pub fn reason(locale: Locale, automation_name: Option<&str>) -> String {
         match (locale, automation_name) {
             (Locale::Ja, Some(name)) => {
-                format!("外部への書き込みは、自動実行「{name}」の設定で常に承認を待ちます。")
+                format!("自動実行「{name}」の設定により、外部への書き込みには毎回承認が必要です。")
             }
             (Locale::Ja, None) => {
-                "外部への書き込みは、この自動実行の設定で常に承認を待ちます。".to_owned()
+                "この自動実行の設定により、外部への書き込みには毎回承認が必要です。".to_owned()
             }
             (Locale::En, Some(name)) => format!(
                 "The automation “{name}” always waits for approval before writing outside chro."
@@ -561,6 +561,7 @@ pub enum CardText {
     Cancel,
     RevisePlaceholder,
     ReviseHint,
+    ExpandQuestion,
     SingleChoice,
     MultipleChoice,
     Skip,
@@ -574,7 +575,7 @@ impl CardText {
             Self::Command => ("コマンド", "Command"),
             Self::Tool => ("ツール", "Tool"),
             Self::McpTool => ("MCP ツール", "MCP tool"),
-            Self::ExternalWrite => ("外部書き込み", "External write"),
+            Self::ExternalWrite => ("外部への書き込み", "External write"),
             Self::ElevatedRisk => ("高リスク", "Elevated risk"),
             Self::Deny => ("却下", "Deny"),
             Self::DenyHint => ("却下", "deny"),
@@ -587,17 +588,18 @@ impl CardText {
             Self::Collapse => ("折りたたむ", "Collapse"),
             Self::Preview => ("プレビュー", "Preview"),
             Self::Markdown => ("Markdown", "Markdown"),
-            Self::PostedInFull => ("実際に投稿される全文", "The full text that will be posted"),
+            Self::PostedInFull => ("投稿する全文", "The full text that will be posted"),
             Self::Copy => ("コピー", "Copy"),
             Self::Cancel => ("キャンセル", "Cancel"),
             Self::RevisePlaceholder => (
-                "どう直すかを書いてください (例: 箇条書きを 2 行にする)",
+                "修正内容を入力してください（例：箇条書きを 2 行にする）",
                 "Say what to change (for example: two bullets only)",
             ),
             Self::ReviseHint => (
                 "エージェントが書き直して、もう一度承認を求めます",
                 "The agent rewrites it and asks again",
             ),
+            Self::ExpandQuestion => ("質問を開く", "Expand question"),
             Self::SingleChoice => ("単一選択", "Single choice"),
             Self::MultipleChoice => ("複数選択", "Multiple choice"),
             Self::Skip => ("スキップ", "Skip"),
@@ -613,7 +615,7 @@ impl CardText {
 
     pub fn policy_lines(locale: Locale, rule: &server_contract::RuleMatch) -> (String, String) {
         let (policy, reason) = match locale {
-            Locale::Ja => ("採否ルール", "理由"),
+            Locale::Ja => ("承認ルール", "理由"),
             Locale::En => ("Policy", "Reason"),
         };
         (
@@ -686,8 +688,8 @@ impl CardText {
     /// The question footer's hint: `1`〜`N` and what pressing one does.
     pub fn option_keys(locale: Locale, multi_select: bool) -> &'static str {
         match (locale == Locale::Ja, multi_select) {
-            (true, false) => "で選ぶとすぐ回答",
-            (true, true) => "で切り替え",
+            (true, false) => "で回答を確定",
+            (true, true) => "で選択・解除",
             (false, false) => "answer at once",
             (false, true) => "toggle",
         }
@@ -1444,7 +1446,7 @@ mod tests {
             decision: server_contract::plugins::Decision::RequireApproval,
         };
         for (locale, policy, reason) in [
-            (Locale::Ja, "採否ルール", "理由"),
+            (Locale::Ja, "承認ルール", "理由"),
             (Locale::En, "Policy", "Reason"),
         ] {
             assert_eq!(
@@ -1561,7 +1563,7 @@ mod tests {
         );
         assert_eq!(
             ExternalWrite::reason(Locale::Ja, Some("リリース判定の共有")),
-            "外部への書き込みは、自動実行「リリース判定の共有」の設定で常に承認を待ちます。"
+            "自動実行「リリース判定の共有」の設定により、外部への書き込みには毎回承認が必要です。"
         );
         assert_eq!(
             write.requested_in(Locale::Ja).as_deref(),

@@ -25,7 +25,7 @@ pub(super) enum Kind {
 impl Kind {
     pub(super) fn label(self, ja: bool) -> &'static str {
         match (self, ja) {
-            (Self::Line, true) => "行コメント",
+            (Self::Line, true) => "行へのコメント",
             (Self::Line, false) => "Line comments",
             (Self::Ci, true) => "CI 失敗",
             (Self::Ci, false) => "CI failures",
@@ -503,7 +503,7 @@ impl ChroShell {
                                     s.jump_to_finding(scope, &jump, cx)
                                 }))
                                 .child(if ja {
-                                    "差分で表示"
+                                    "差分を表示"
                                 } else {
                                     "Show in diff"
                                 }),
@@ -553,7 +553,7 @@ impl ChroShell {
         let (label, tint) = if failed > 0 {
             (
                 if ja {
-                    format!("{failed} 件のチェック失敗")
+                    format!("{failed} 件のチェックに失敗")
                 } else {
                     format!("{failed} failed")
                 },
@@ -771,7 +771,7 @@ mod tests {
         drafts.toggle(scope, &cards[0]);
         drafts.add(scope, "a.rs", cards[0].anchor.clone(), "User comment");
         let message = review_message(Locale::Ja, drafts.comments(scope));
-        assert!(message.contains("行コメント 1 · CI 失敗 1 · PR レビュー 1"));
+        assert!(message.contains("行へのコメント 1 · CI 失敗 1 · PR レビュー 1"));
         assert!(message.contains("## 3. PR レビュー · #421"));
         assert!(message.contains("@amy") && !message.contains("Done"));
         let mut pr = fixture();

@@ -290,6 +290,7 @@ fn main() {
             cx,
         );
         host::services::backend::install_backend(cx, backend_settings.unwrap_or_default());
+        host::services::dictation::install_dictation(cx);
         // Phase 1 — first window. macOS overlays its traffic lights; other
         // platforms retain the native caption buttons and drag region.
         let initial_window_bounds = window_state::initial_window_bounds(cx);

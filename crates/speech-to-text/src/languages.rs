@@ -43,6 +43,18 @@ pub fn codes() -> Vec<&'static str> {
     LANGUAGES.iter().map(|(code, _)| *code).collect()
 }
 
+/// A language code for an explicit locale or recognizer name.
+pub fn code(locale_or_name: &str) -> Option<&'static str> {
+    let input = locale_or_name.trim();
+    let language = input.split(['-', '_']).next()?;
+    LANGUAGES
+        .iter()
+        .find(|(code, name)| {
+            code.eq_ignore_ascii_case(language) || name.eq_ignore_ascii_case(input)
+        })
+        .map(|(code, _)| *code)
+}
+
 /// The recognizer's name for a locale ("ja-JP", "zh-Hans", "en").
 pub fn name(locale: &str) -> Option<&'static str> {
     let language = locale.split(['-', '_']).next().unwrap_or_default();

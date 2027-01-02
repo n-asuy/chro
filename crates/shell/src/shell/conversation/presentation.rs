@@ -655,11 +655,11 @@ fn activity_summary_noun(kind: ActivitySummaryKind, count: usize, locale: Locale
         return match kind {
             ActivitySummaryKind::Thought => "思考",
             ActivitySummaryKind::Command => "コマンド",
-            ActivitySummaryKind::FileEdit => "ファイル編集",
+            ActivitySummaryKind::FileEdit => "ファイルの編集",
             ActivitySummaryKind::FileRead => "ファイル読み込み",
             ActivitySummaryKind::Search => "検索",
-            ActivitySummaryKind::PlanStep => "プランのステップ",
-            ActivitySummaryKind::ToolCall => "ツール呼び出し",
+            ActivitySummaryKind::PlanStep => "計画のステップ",
+            ActivitySummaryKind::ToolCall => "ツールの呼び出し",
         };
     }
     match (kind, count == 1) {
@@ -785,7 +785,7 @@ pub(in crate::shell) fn activity_group_summary(
             .map(
                 |(kind, n)| match (ja, kind == ActivitySummaryKind::FileRead) {
                     (true, true) => format!("{n} ファイル"),
-                    (true, false) => format!("{n} 件の検索"),
+                    (true, false) => format!("検索 {n} 件"),
                     (false, true) => format!("{n} file{}", if n == 1 { "" } else { "s" }),
                     (false, false) => format!("{n} search{}", if n == 1 { "" } else { "es" }),
                 },
@@ -1287,10 +1287,21 @@ pub(in crate::shell) fn tool_action_summary(
                 // already show, so only failures earn a line of their own.
                 let failure = match result.exit_status.as_ref() {
                     Some(backend_protocol::CommandExitStatus::ExitCode { code }) if *code != 0 => {
-                        Some(format!("exit code {code}"))
+                        Some(if locale == Locale::Ja {
+                            format!("終了コード {code}")
+                        } else {
+                            format!("exit code {code}")
+                        })
                     }
                     Some(backend_protocol::CommandExitStatus::Success { success }) if !*success => {
-                        Some("failed".to_string())
+                        Some(
+                            if locale == Locale::Ja {
+                                "失敗"
+                            } else {
+                                "failed"
+                            }
+                            .to_string(),
+                        )
                     }
                     _ => None,
                 };
@@ -1319,7 +1330,11 @@ pub(in crate::shell) fn tool_action_summary(
             let mut detail = arguments.as_ref().map(pretty_json).unwrap_or_default();
             if let Some(result) = result {
                 if !detail.is_empty() {
-                    detail.push_str("\n\nresult\n");
+                    detail.push_str(if locale == Locale::Ja {
+                        "\n\n結果\n"
+                    } else {
+                        "\n\nresult\n"
+                    });
                 }
                 detail.push_str(&pretty_json(&result.value));
             }
@@ -1345,7 +1360,15 @@ pub(in crate::shell) fn tool_action_summary(
                 .join("\n"),
         ),
         ActionType::Other { description } => (tool_name.to_string(), description.clone()),
-        ActionType::Unknown => (tool_name.to_string(), "Unknown tool action".into()),
+        ActionType::Unknown => (
+            tool_name.to_string(),
+            if locale == Locale::Ja {
+                "不明なツール操作"
+            } else {
+                "Unknown tool action"
+            }
+            .into(),
+        ),
     }
 }
 
@@ -1574,7 +1597,7 @@ pub(in crate::shell) fn work_section_summary(
         return match (live, elapsed) {
             (true, _) => "作業中".into(),
             (false, Some(elapsed)) => format!("作業時間 {}", format_work_duration(elapsed)),
-            (false, None) => "作業済み".into(),
+            (false, None) => "作業完了".into(),
         };
     }
     match (live, elapsed) {

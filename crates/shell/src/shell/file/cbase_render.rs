@@ -171,9 +171,11 @@ impl ChroShell {
                             .cloned()
                             .map(SharedString::from)
                             .collect::<Vec<_>>();
-                        labels.push(SharedString::from("Custom value…"));
+                        labels.push(SharedString::from(
+                            self.ui_label("Custom value…", "値を入力…"),
+                        ));
                         if can_clear {
-                            labels.push(SharedString::from("Clear"));
+                            labels.push(SharedString::from(self.ui_label("Clear", "クリア")));
                         }
                         let toggle_shell = cx.weak_entity();
                         let toggle_resource = resource.clone();
@@ -191,7 +193,7 @@ impl ChroShell {
                             labels,
                             selected,
                         )
-                        .placeholder("Choose value")
+                        .placeholder(self.ui_label("Choose value", "値を選択"))
                         .open(true)
                         .on_toggle(move |open, _window, cx| {
                             let _ = toggle_shell.update(cx, |shell, cx| {
@@ -279,7 +281,11 @@ impl ChroShell {
                             "November",
                             "December",
                         ];
-                        const WEEKDAYS: [&str; 7] = ["S", "M", "T", "W", "T", "F", "S"];
+                        let weekdays = if self.locale() == Locale::Ja {
+                            ["日", "月", "火", "水", "木", "金", "土"]
+                        } else {
+                            ["S", "M", "T", "W", "T", "F", "S"]
+                        };
 
                         let current = input.read(cx).content().to_owned();
                         let can_clear = !current.trim().is_empty();
@@ -333,11 +339,15 @@ impl ChroShell {
                                         div()
                                             .text_size(px(11.5))
                                             .font_weight(gpui::FontWeight::MEDIUM)
-                                            .child(format!(
-                                                "{} {}",
-                                                MONTHS[month.month0() as usize],
-                                                month.year()
-                                            )),
+                                            .child(if self.locale() == Locale::Ja {
+                                                format!("{}年{}月", month.year(), month.month())
+                                            } else {
+                                                format!(
+                                                    "{} {}",
+                                                    MONTHS[month.month0() as usize],
+                                                    month.year()
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -366,7 +376,7 @@ impl ChroShell {
                                     .w_full()
                                     .flex()
                                     .flex_wrap()
-                                    .children(WEEKDAYS.into_iter().enumerate().map(
+                                    .children(weekdays.into_iter().enumerate().map(
                                         |(index, label)| {
                                             div()
                                                 .id(("cbase-date-weekday", index))
@@ -457,7 +467,7 @@ impl ChroShell {
                                                     )
                                                 },
                                             ))
-                                            .child("Custom date…"),
+                                            .child(self.ui_label("Custom date…", "日付を入力…")),
                                     )
                                     .when(can_clear, |footer| {
                                         footer.child(
@@ -487,7 +497,7 @@ impl ChroShell {
                                                         }
                                                     },
                                                 ))
-                                                .child("Clear"),
+                                                .child(self.ui_label("Clear", "クリア")),
                                         )
                                     }),
                             )
@@ -589,8 +599,15 @@ impl ChroShell {
         let session = self.knowledge_views.sessions.get(resource)?;
         if let Some(error) = session.query.parse_error.clone() {
             return Some(
-                self.resource_empty_state("Invalid .cbase file", path, &error)
-                    .into_any_element(),
+                self.resource_empty_state(
+                    self.ui_label(
+                        "Invalid .cbase file",
+                        ".cbase ファイルの形式が正しくありません",
+                    ),
+                    path,
+                    &error,
+                )
+                .into_any_element(),
             );
         }
         if session.query.loading && session.query.document.is_none() {
@@ -602,14 +619,21 @@ impl ChroShell {
                     .justify_center()
                     .text_size(px(12.0))
                     .text_color(p::muted())
-                    .child("Loading…")
+                    .child(self.ui_label("Loading…", "読み込み中…"))
                     .into_any_element(),
             );
         }
         if let Some(error) = session.query.load_error.clone() {
             return Some(
-                self.resource_empty_state("Failed to load .cbase", path, &error)
-                    .into_any_element(),
+                self.resource_empty_state(
+                    self.ui_label(
+                        "Failed to load .cbase",
+                        ".cbase ファイルを読み込めませんでした",
+                    ),
+                    path,
+                    &error,
+                )
+                .into_any_element(),
             );
         }
         let document = session.query.document.as_ref()?;
@@ -1033,7 +1057,11 @@ impl ChroShell {
                             div()
                                 .text_size(px(10.5))
                                 .text_color(p::muted())
-                                .child(format!("{detail} · {} results", total_count)),
+                                .child(if self.locale() == Locale::Ja {
+                                    format!("{detail} · {} 件", total_count)
+                                } else {
+                                    format!("{detail} · {} results", total_count)
+                                }),
                         ),
                 )
                 .child(
@@ -1088,10 +1116,11 @@ impl ChroShell {
                                     div()
                                         .text_size(px(10.5))
                                         .text_color(p::muted())
-                                        .child(if row_count < total_count {
-                                            format!("{row_count} shown · {total_count} matches")
-                                        } else {
-                                            format!("{total_count} results")
+                                        .child(match (self.locale(), row_count < total_count) {
+                                            (Locale::Ja, true) => format!("{total_count} 件中 {row_count} 件を表示"),
+                                            (Locale::Ja, false) => format!("{total_count} 件"),
+                                            (Locale::En, true) => format!("{row_count} shown · {total_count} matches"),
+                                            (Locale::En, false) => format!("{total_count} results"),
                                         }),
                                 )
                                 .when(defined_filter_count + view_filter_count > 0, |toolbar| {
@@ -1103,10 +1132,11 @@ impl ChroShell {
                                             .py(px(2.0))
                                             .text_size(px(10.0))
                                             .text_color(p::blue())
-                                            .child(format!(
-                                                "{} filters",
-                                                defined_filter_count + view_filter_count
-                                            )),
+                                            .child(if self.locale() == Locale::Ja {
+                                                format!("フィルター {} 件", defined_filter_count + view_filter_count)
+                                            } else {
+                                                format!("{} filters", defined_filter_count + view_filter_count)
+                                            }),
                                     )
                                 })
                                 .child(div().flex().items_center().gap(px(5.0)).text_size(px(11.0)).child(self.text(T::FileSort)).child(div().w(px(180.0)).child(sort_select)))
@@ -1168,7 +1198,7 @@ impl ChroShell {
                                             shell.create_cbase_note(note_resource.clone(), cx)
                                         }))
                                         .child(icon("plus", 12.0, p::muted()))
-                                        .child("New"),
+                                        .child(self.ui_label("New", "新規")),
                                 ),
                         ),
                 )
@@ -1195,7 +1225,11 @@ impl ChroShell {
                                         .py(px(3.0))
                                         .text_size(px(10.5))
                                         .text_color(p::muted())
-                                        .child(format!("{summary} · base"))
+                                        .child(if self.locale() == Locale::Ja {
+                                            format!("{summary} · 基本設定")
+                                        } else {
+                                            format!("{summary} · base")
+                                        })
                                 },
                             ))
                             .children(view_filter_summaries.iter().enumerate().map(
@@ -1387,7 +1421,7 @@ impl ChroShell {
                                                 .justify_center()
                                                 .text_size(px(12.0))
                                                 .text_color(p::muted())
-                                                .child("No matching files")
+                                                .child(self.ui_label("No matching files", "一致するファイルはありません"))
                                         })
                                         .when(row_count > 0, |body| body.child(
                                             list(list_state.clone(), move |row_index, _window, cx| {
@@ -1435,9 +1469,9 @@ impl ChroShell {
                                         },
                                     ))
                                     .child(if loading_more {
-                                        "Loading…"
+                                        self.ui_label("Loading…", "読み込み中…")
                                     } else {
-                                        "Load 250 more"
+                                        self.ui_label("Load 250 more", "さらに 250 件を読み込む")
                                     }),
                             ),
                     )

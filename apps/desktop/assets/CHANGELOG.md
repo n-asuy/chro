@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.89
+
+- In **Settings › General › Dictation**, choose **This Mac** to transcribe speech locally or **Remote server** to skip the 2.52 GB model download. Connect over HTTP, HTTPS, or an SSH tunnel (`ssh://host:port`) to a server that accepts `POST /v1/audio/transcriptions`. You can specify a model name, select **Test connection**, and save an API key for each server URL in the system Keychain. Opening a session card at the edge of the screen no longer interrupts a recording in the main window
+- Session cards at the edge of the screen now expand when a question or approval needs your attention. When space is tight, the request header scrolls with the conversation so you can read earlier replies above the prompt. Collapse a pending question with one click to read the full conversation, then expand it when you’re ready to answer
+- On desktop and iPhone, Japanese labels, menus, setup guides, spoken language names, approval notices, and review actions now use clearer, more natural wording
+- On macOS, browsers Chro launches for automation now run under their own app identity, so macOS no longer asks you to let Chro access data from other apps. To enable browser integration for a command-line agent, add the flags to **Arguments** in **Settings › Agents**. Chro no longer adds them by default
+
 ## 0.1.88
 
 - On iPhone, the composer, tab bars, and sheets move with the keyboard, even as you swipe down to dismiss it. Compact menus and action sheets open faster and close with a short downward flick, matching the speed of your finger as you lift it. Animations run at up to 120 Hz on supported displays, and you’ll feel a subtle tap when you make a selection

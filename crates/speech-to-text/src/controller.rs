@@ -7,9 +7,10 @@ use crate::{
     model::Model,
     observation::{Observation, SessionSnapshot, SessionStatus},
     privacy::{first_missing, Privacy},
+    remote::RemoteSpeech,
     session::{OnWords, Recording, Transcript},
     worker::Speech,
-    ENGINE_PACK, SUPPORTED,
+    RemoteProbe, RemoteSttConfig, ENGINE_PACK, SUPPORTED,
 };
 use anyhow::Context as _;
 use native_packs::Kind;
@@ -44,6 +45,8 @@ pub enum ModelState {
 pub struct DictationStatus {
     /// Whether this machine can dictate at all.
     pub supported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_url: Option<String>,
     pub model: ModelState,
     pub total_bytes: u64,
     /// Codes of the languages the settings offer.
@@ -98,6 +101,7 @@ enum Download {
 pub struct Dictation {
     model: Model,
     speech: Arc<Speech>,
+    remote: Mutex<Option<Arc<RemoteSpeech>>>,
     /// Source of the signed speech engine the worker admits. It downloads
     /// with the model, into the same speech-models area.
     packs: native_packs::Manager,
@@ -134,6 +138,7 @@ impl Dictation {
         Self {
             model,
             speech,
+            remote: Mutex::default(),
             packs: native_packs::Manager::new(packs),
             download: Mutex::new(Download::Idle),
             recording: AsyncMutex::new(None),
@@ -194,6 +199,36 @@ impl Dictation {
         held
     }
 
+    pub async fn probe_remote(config: &RemoteSttConfig) -> anyhow::Result<RemoteProbe> {
+        RemoteSpeech::new(config.clone())?.probe().await
+    }
+
+    pub fn set_remote(&self, config: Option<RemoteSttConfig>) -> anyhow::Result<()> {
+        let next = config.map(RemoteSpeech::new).transpose()?.map(Arc::new);
+        *self.remote.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        self.emit_status();
+        Ok(())
+    }
+
+    fn remote(&self) -> Option<Arc<RemoteSpeech>> {
+        self.remote
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn remote_config(&self) -> Option<RemoteSttConfig> {
+        self.remote().map(|remote| remote.config.clone())
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote().is_some()
+    }
+
+    pub fn local_model_state(&self) -> ModelState {
+        self.model_state()
+    }
+
     fn model_state(&self) -> ModelState {
         match &*self.download.lock().unwrap_or_else(|err| err.into_inner()) {
             Download::Running { received, .. } => ModelState::Downloading {
@@ -208,9 +243,19 @@ impl Dictation {
     }
 
     pub fn status(&self) -> DictationStatus {
+        let remote = self.remote();
         DictationStatus {
-            supported: SUPPORTED,
-            model: self.model_state(),
+            supported: if remote.is_some() {
+                cfg!(target_os = "macos") || audio_source() != AudioSource::Microphone
+            } else {
+                SUPPORTED
+            },
+            model: if remote.is_some() {
+                ModelState::Installed
+            } else {
+                self.local_model_state()
+            },
+            remote_url: remote.map(|r| r.redact(&r.config.url)),
             total_bytes: self.total_bytes(),
             languages: languages::codes(),
             session: self.session_status(),
@@ -421,14 +466,15 @@ impl Dictation {
             );
             return Ok(DictationStart::Busy);
         };
-        let outcome = if !SUPPORTED {
+        let remote = self.remote();
+        let outcome = if remote.is_none() && !SUPPORTED {
             Ok(DictationStart::Unavailable {
                 reason: "Dictation needs a Mac with Apple silicon.".into(),
             })
-        } else if !self.installed() {
+        } else if remote.is_none() && !self.installed() {
             Ok(DictationStart::ModelMissing)
         } else {
-            self.begin(&claim, language, live).await
+            self.begin(&claim, language, live, remote).await
         };
         if !matches!(outcome, Ok(DictationStart::Started)) {
             self.observation.update(owner, claim.start, |state| {
@@ -470,6 +516,7 @@ impl Dictation {
         claim: &Claim,
         language: Option<String>,
         live: bool,
+        remote: Option<Arc<RemoteSpeech>>,
     ) -> anyhow::Result<DictationStart> {
         let source = audio_source();
         if source == AudioSource::Microphone {
@@ -481,10 +528,6 @@ impl Dictation {
         if !self.holds(claim) {
             return Ok(DictationStart::Cancelled);
         }
-        let expected = languages::expected(language.as_deref(), &languages::preferred())
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
         let events = self.events.clone();
         let owner = claim.owner.clone();
         let observation = self.observation.clone();
@@ -505,7 +548,15 @@ impl Dictation {
                 });
             })
         });
-        let (recording, feed) = Recording::start(Arc::clone(&self.speech), expected, on_words);
+        let (recording, feed) = if let Some(remote) = remote {
+            Recording::start_remote(remote, language, on_words)
+        } else {
+            let expected = languages::expected(language.as_deref(), &languages::preferred())
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            Recording::start(Arc::clone(&self.speech), expected, on_words)
+        };
         let events = self.events.clone();
         let owner = claim.owner.clone();
         let observation = self.observation.clone();

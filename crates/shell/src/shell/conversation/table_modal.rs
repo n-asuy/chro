@@ -849,7 +849,7 @@ impl Render for TableModal {
             .text_size(px(11.5))
             .text_color(p::quiet_text())
             .child(if ja {
-                "見出し行と 1 列目を固定 · 横にスクロールできます"
+                "見出し行と 1 列目は固定です。横にスクロールできます"
             } else {
                 "Header row and first column stay fixed · scrolls sideways"
             })

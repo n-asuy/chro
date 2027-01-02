@@ -5,6 +5,17 @@ use gpui::{
     AvailableSpace, ContentMask, Element, ElementId, GlobalElementId, InspectorElementId, LayoutId,
 };
 
+fn sticky_fits(viewport: f32, header: f32) -> bool {
+    viewport - header >= 260.0
+}
+
+#[test]
+fn sticky_reserves_space_for_the_response() {
+    assert!(!sticky_fits(331.0, 72.0));
+    assert!(sticky_fits(332.0, 72.0));
+    assert!(sticky_fits(600.0, 72.0));
+}
+
 #[derive(Default)]
 pub(super) struct HeaderFrame {
     pub(super) viewport: Cell<Bounds<Pixels>>,
@@ -436,7 +447,12 @@ impl Element for Transcript {
             });
         }
 
-        let rest = scrolling::sticky_rest(self.shell.read(cx).request_row_padding());
+        // A short request can still cover the response above an Edge question.
+        let owner = self.shell.read(cx);
+        if owner.is_edge() && owner.active_approval_for_tab(self.tab_id, cx).is_some() {
+            return None;
+        }
+        let rest = scrolling::sticky_rest(owner.request_row_padding());
         let headers = self.frame.headers.borrow();
         let pinned_row = self
             .content
@@ -512,6 +528,9 @@ impl Element for Transcript {
             window,
             cx,
         );
+        if !sticky_fits(bounds.size.height.into(), measured.height.into()) {
+            return None;
+        }
         let y = scrolling::sticky_top(rest, f32::from(measured.height), next_top);
         let visible_top = bounds.top().max(bounds.top() + px(y));
         let visible_bottom = bounds.bottom().min(bounds.top() + px(y) + measured.height);

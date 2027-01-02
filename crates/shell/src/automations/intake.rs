@@ -207,21 +207,29 @@ pub(crate) fn intake_status_label(
         IntakeStatus::Denied => (IntakeTone::Quiet, localized(locale, "却下済み", "Declined")),
         IntakeStatus::RateLimited => (
             IntakeTone::Stopped,
-            localized(locale, "1 時間の上限で停止", "Stopped at hourly limit"),
+            localized(
+                locale,
+                "1 時間あたりの上限に達したため停止",
+                "Stopped at hourly limit",
+            ),
         ),
         IntakeStatus::MinuteLimit => (
             IntakeTone::Stopped,
-            localized(locale, "時間上限で停止", "Stopped at time limit"),
+            localized(locale, "制限時間に達したため停止", "Stopped at time limit"),
         ),
         IntakeStatus::TurnLimit => (
             IntakeTone::Stopped,
-            localized(locale, "ターン上限で停止", "Stopped at turn limit"),
+            localized(
+                locale,
+                "ターン数の上限に達したため停止",
+                "Stopped at turn limit",
+            ),
         ),
     })
 }
 
 /// The quiet line above a turn an external event started:
-/// "Slack #eng-requests · 田中 由紀 のメンションから開始".
+/// "Slack #eng-requests · 田中 由紀 からのメンションで開始".
 pub(crate) fn origin_line(origin: &AutomationOrigin, locale: Locale) -> String {
     let author = origin.author.trim();
     let channel = origin.channel.trim();
@@ -229,7 +237,7 @@ pub(crate) fn origin_line(origin: &AutomationOrigin, locale: Locale) -> String {
     match (&origin.trigger, ja) {
         (AutomationTrigger::SlackMention { .. }, true) => {
             format!(
-                "Slack {} · {author} のメンションから開始",
+                "Slack {} · {author} からのメンションで開始",
                 channel_name(channel)
             )
         }
@@ -240,7 +248,7 @@ pub(crate) fn origin_line(origin: &AutomationOrigin, locale: Locale) -> String {
             )
         }
         (AutomationTrigger::LinearAssigned { .. }, true) => {
-            format!("Linear {channel} · {author} の割り当てから開始")
+            format!("Linear {channel} · {author} による割り当てで開始")
         }
         (AutomationTrigger::LinearAssigned { .. }, false) => {
             format!("Started from {author}’s assignment in Linear {channel}")
@@ -254,13 +262,13 @@ pub(crate) fn origin_line(origin: &AutomationOrigin, locale: Locale) -> String {
             } else {
                 ""
             };
-            format!("GitHub {channel} · {author} の{gap}{label}から開始")
+            format!("GitHub {channel} · {author} の{gap}{label}で開始")
         }
         (AutomationTrigger::GithubEvent { event, .. }, false) => format!(
             "Started when {} on GitHub {channel} ({author})",
             github_event_label(event, locale).to_lowercase()
         ),
-        (_, true) => format!("Webhook {channel} · {author} から開始"),
+        (_, true) => format!("Webhook {channel} · {author} からの通知で開始"),
         (_, false) => format!("Started from Webhook {channel} ({author})"),
     }
 }
@@ -437,7 +445,7 @@ mod tests {
         let origin = origin(slack());
         assert_eq!(
             origin_line(&origin, Locale::Ja),
-            "Slack #eng-requests · 田中 由紀 のメンションから開始"
+            "Slack #eng-requests · 田中 由紀 からのメンションで開始"
         );
         assert_eq!(origin_link(&origin, Locale::Ja), Some("スレッドを開く"));
         let github = AutomationOrigin {
@@ -451,7 +459,7 @@ mod tests {
         };
         assert_eq!(
             origin_line(&github, Locale::Ja),
-            "GitHub acme/demo · alice の PR のチェック失敗から開始"
+            "GitHub acme/demo · alice の PR のチェック失敗で開始"
         );
         let mut quiet = origin.clone();
         quiet.thread_url.clear();

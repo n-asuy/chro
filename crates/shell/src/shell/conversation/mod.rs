@@ -456,8 +456,8 @@ impl ConversationListView {
     /// Height of the anchored turn: from the top of its first row down to the
     /// bottom of the lowest row the list has laid out. Rows below the viewport
     /// are never measured, so the walk stops once the turn already fills the
-    /// viewport. `None` means the anchor row itself has no measured bounds —
-    /// the list has either scrolled past it or has not laid it out yet.
+    /// viewport. `None` means the anchor row itself has no measured bounds.
+    /// The list has either scrolled past it or has not laid it out yet.
     fn anchored_tail_height(&self, anchor_row: usize, viewport_height: Pixels) -> Option<Pixels> {
         let anchor_top = self.state.bounds_for_item(anchor_row)?.top();
         let mut tail = Pixels::ZERO;
@@ -736,7 +736,7 @@ impl Render for ConversationListView {
                     shell.open_conversation_context_menu(tab_id, event.position, cx);
                 });
             })
-            // Pressing anywhere else — the composer above all — collapses the
+            // Pressing elsewhere, including in the composer, collapses the
             // selection, so the transcript and the focused field never both
             // hold one and Copy always has a single candidate.
             .on_mouse_down_out(move |event, _window, cx| {
@@ -1475,6 +1475,21 @@ impl Render for ConversationMessageNavView {
 }
 
 impl ChroShell {
+    pub(super) fn effort_label(&self, effort: &ReasoningEffort) -> &'static str {
+        if self.locale() == Locale::En {
+            return runtime_options::reasoning_label(Some(effort));
+        }
+        match effort {
+            ReasoningEffort::Low => "低",
+            ReasoningEffort::Medium => "中",
+            ReasoningEffort::High => "高",
+            ReasoningEffort::Xhigh => "非常に高い",
+            ReasoningEffort::Max => "最大",
+            ReasoningEffort::Ultra => "超高",
+            ReasoningEffort::Persistent => "継続",
+        }
+    }
+
     pub(super) fn conversation_render_counts(&self, cx: &App) -> Vec<(String, u64)> {
         self.conversation_views
             .list_views
@@ -2312,8 +2327,8 @@ impl ChroShell {
         };
         // Both lists lay out from the top: a transcript shorter than the
         // viewport starts under the header instead of hanging off the bottom
-        // edge. Following the tail is explicit — every feed update pins a
-        // following tab to the end — so opening a long session still lands on
+        // edge. Each feed update pins a
+        // following tab to the end, so opening a long session still lands on
         // the newest turn.
         let state = sync(&self.conversation_views.list_states, ListAlignment::Top);
         if total > 0 {
@@ -4503,16 +4518,28 @@ impl ChroShell {
                 .text_size(px(11.5))
                 .text_color(if *failed { p::deleted() } else { p::muted() })
                 .child(if entry.content.trim().is_empty() {
-                    format!(
-                        "{} process{}{}",
-                        execution_processes,
-                        if *execution_processes == 1 { "" } else { "es" },
-                        if *needs_setup {
-                            " · setup required"
-                        } else {
-                            ""
-                        }
-                    )
+                    if self.locale() == Locale::Ja {
+                        format!(
+                            "{} プロセス{}",
+                            execution_processes,
+                            if *needs_setup {
+                                " · 設定が必要です"
+                            } else {
+                                ""
+                            }
+                        )
+                    } else {
+                        format!(
+                            "{} process{}{}",
+                            execution_processes,
+                            if *execution_processes == 1 { "" } else { "es" },
+                            if *needs_setup {
+                                " · setup required"
+                            } else {
+                                ""
+                            }
+                        )
+                    }
                 } else {
                     entry.content.clone()
                 })
@@ -5592,7 +5619,10 @@ impl ChroShell {
                 })
                 .detach();
             }
-            (Err("Rendering diagram…".into()), true)
+            (
+                Err(self.ui_label("Rendering diagram…", "図を描画中…").into()),
+                true,
+            )
         };
         if kind == DiagramKind::Svg && !loading && rendered.is_err() {
             return self.conversation_markdown_raw_code(tab_id, identity, body);
@@ -5790,7 +5820,11 @@ impl ChroShell {
                         .border_color(p::card_border())
                         .text_size(px(11.0))
                         .text_color(p::deleted())
-                        .child(format!("Couldn’t render diagram · {error}")),
+                        .child(if self.locale() == Locale::Ja {
+                            format!("図を表示できませんでした（{error}）")
+                        } else {
+                            format!("Couldn’t render diagram · {error}")
+                        }),
                 )
             })
             .into_any_element()
@@ -6264,7 +6298,7 @@ impl ChroShell {
     ///
     /// It is the transcript's renderer, column and typography, so the same
     /// document reads the same whether it arrives in a message or is opened
-    /// from disk — and prose that wraps mid-run keeps flowing (a bold lead-in
+    /// from disk, and prose that wraps mid-run keeps flowing (a bold lead-in
     /// no longer strands the rest of its sentence on the next line, which the
     /// editor's per-span renderer cannot avoid). Selection comes with it: the
     /// surface paints one row into the tab's registry, and the shell's existing
@@ -7409,7 +7443,7 @@ impl ChroShell {
     pub(super) fn conversation_empty_state(&self, cx: &mut Context<Self>) -> AnyElement {
         let can_retry_backend = matches!(self.hydration, HydrationState::Degraded(_));
         let retry_shell = cx.weak_entity();
-        let (title, detail) = hydration_empty_state_copy(&self.hydration);
+        let (title, detail) = hydration_empty_state_copy(&self.hydration, self.locale());
         div()
             .flex_1()
             .min_h_0()
@@ -7471,7 +7505,10 @@ impl ChroShell {
                                     });
                                 })
                                 .child(icon("refresh-cw", 12.0, p::muted()))
-                                .child("Retry local backend"),
+                                .child(self.ui_label(
+                                    "Retry local backend",
+                                    "ローカルのバックエンドに再接続",
+                                )),
                         )
                     }),
             )
@@ -7924,7 +7961,7 @@ impl ChroShell {
                                     .into_any_element()
                             }
                             RuntimeMenuItem::Effort(effort) => {
-                                let label = runtime_options::reasoning_label(Some(&effort));
+                                let label = self.effort_label(&effort);
                                 let active = profile.reasoning_effort.as_ref() == Some(&effort);
                                 row.child(icon("sparkles", 14.0, p::muted()))
                                     .child(div().flex_1().child(label))
@@ -7933,8 +7970,8 @@ impl ChroShell {
                             }
                             RuntimeMenuItem::Speed(speed) => {
                                 let (label, description) = match speed {
-                                    SpeedMode::Standard => ("Standard", "Default speed"),
-                                    SpeedMode::Fast => ("Fast", "Faster output, more usage"),
+                                    SpeedMode::Standard => (self.ui_label("Standard", "標準"), self.ui_label("Default speed", "標準の速度")),
+                                    SpeedMode::Fast => (self.ui_label("Fast", "高速"), self.ui_label("Faster output, more usage", "出力が速くなり、使用量が増えます")),
                                 };
                                 let active = profile.speed == Some(speed)
                                     || (profile.speed.is_none() && speed == SpeedMode::Standard);
@@ -8327,15 +8364,38 @@ impl ChroShell {
                 label,
                 value,
                 icon: icon_name,
-                ..
+                view,
             } => row
                 .child(icon(icon_name, 14.0, p::muted()))
-                .child(div().flex_1().child(label))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(if view == ComposerPopoverView::Runtime {
+                            self.ui_label("Runtime", "実行環境")
+                        } else {
+                            label
+                        }),
+                )
                 .child(
                     div()
                         .text_size(px(11.0))
                         .text_color(p::muted())
-                        .child(value),
+                        .child(match view {
+                            ComposerPopoverView::Reasoning if self.locale() == Locale::Ja => {
+                                profile.map_or(value, |profile| {
+                                    self.localized_effort_value(
+                                        profile,
+                                        &self.agents.read(cx).runtime_models(),
+                                    )
+                                })
+                            }
+                            ComposerPopoverView::Model
+                                if profile.is_some_and(|p| p.model.is_none()) =>
+                            {
+                                self.text(T::AgentsIsDefault).into()
+                            }
+                            _ => value,
+                        }),
                 )
                 .child(icon("chevron-right", 14.0, p::muted()))
                 .into_any_element(),
@@ -8382,11 +8442,7 @@ impl ChroShell {
                     .and_then(|profile| profile.reasoning_effort.as_ref())
                     == Some(&effort);
                 row.child(icon("asterisk", 14.0, p::muted()))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(runtime_options::reasoning_label(Some(&effort))),
-                    )
+                    .child(div().flex_1().child(self.effort_label(&effort)))
                     .when(active, |row| row.child(icon("check", 14.0, p::text())))
                     .into_any_element()
             }
@@ -8445,13 +8501,16 @@ impl ChroShell {
                         .flex_none()
                         .text_size(px(10.0))
                         .text_color(p::muted())
-                        .child(skill_source_label(&skill.source)),
+                        .child(match skill_source_label(&skill.source) {
+                            "workspace" => self.ui_label("workspace", "ワークスペース"),
+                            label => label,
+                        }),
                 )
                 .into_any_element(),
             ComposerPopoverItem::Session(task) => {
                 let short_id: String = task.id.to_string().chars().take(8).collect();
                 let label = if task.title.is_empty() {
-                    "Task".to_string()
+                    self.ui_label("Task", "タスク").to_string()
                 } else {
                     task.title.clone()
                 };
@@ -9276,7 +9335,7 @@ impl ChroShell {
                         .px(px(12.0))
                         .text_size(px(12.0))
                         .text_color(p::muted())
-                        .child("1 item in queue"),
+                        .child(self.ui_label("1 item in queue", "送信待ち 1 件")),
                 )
                 .child(
                     div()
@@ -9420,7 +9479,7 @@ impl ChroShell {
                     });
                 })
                 .child(icon("link", 16.0, p::muted()))
-                .child("Refs")
+                .child(self.ui_label("Refs", "関連"))
                 .child(
                     div()
                         .min_w(px(20.0))

@@ -987,7 +987,7 @@ mod message_tests {
             (
                 T::CloudResultTitle,
                 "Cloud result on hold",
-                "保留中のクラウドの結果",
+                "Cloud の実行結果を保留中",
             ),
             (
                 T::CloudResultMerge,
@@ -999,7 +999,7 @@ mod message_tests {
                 "Replace with the result",
                 "結果で置き換え",
             ),
-            (T::CloudResultKeep, "Keep my changes", "手元を残す"),
+            (T::CloudResultKeep, "Keep my changes", "手元の変更を残す"),
             (T::CloudResultDismiss, "Dismiss", "閉じる"),
             (
                 T::CloudAgentComputerOnly,

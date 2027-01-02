@@ -34,7 +34,7 @@ impl Trial {
             kind: ActionKind::FileChange,
             path: field(t("対象パス", "Target path")),
             command: field(t("コマンド", "Command")),
-            added: field(t("差分抜粋", "Diff excerpt")),
+            added: field(t("差分の抜粋", "Diff excerpt")),
             origin: field("chat"),
             generation: 0,
             verdict: None,
@@ -175,9 +175,12 @@ fn results(verdict: &PolicyVerdict, locale: Locale) -> Div {
             .child(t("結果", "Outcome"))
             .child(verdict_badge(verdict.decision, locale))
             .child(meta(if verdict.decision.is_some() {
-                t("最も厳しい判定を採ります", "The strictest decision wins")
+                t("最も厳しい判定を優先します", "The strictest decision wins")
             } else {
-                t("既存の承認設定のまま", "Existing approval settings apply")
+                t(
+                    "既存の承認設定を適用します",
+                    "Existing approval settings apply",
+                )
             })),
     )
 }
@@ -249,11 +252,11 @@ impl ChroShell {
         };
         let row = || div().flex().items_center().gap(px(8.));
         let kinds = [
-            (FileChange, t("ファイル変更", "File change")),
+            (FileChange, t("ファイルの変更", "File change")),
             (Command, t("コマンド", "Command")),
-            (Push, "Push"),
+            (Push, t("プッシュ", "Push")),
             (PrCreate, t("PR 作成", "Create PR")),
-            (ExternalWrite, t("外部書き込み", "External write")),
+            (ExternalWrite, t("外部への書き込み", "External write")),
         ];
         let segments = div()
             .flex()
@@ -297,7 +300,7 @@ impl ChroShell {
             .child(
                 row()
                     .child(segments)
-                    .child(meta("origin"))
+                    .child(meta(t("操作元", "origin")))
                     .child(field(&trial.origin)),
             );
         if trial.kind != Command {
@@ -336,7 +339,7 @@ impl ChroShell {
         );
         let examples = [
             (
-                t("テーブル削除", "Drop table"),
+                t("テーブルを削除", "Drop table"),
                 "migrations/001.sql",
                 "DROP TABLE sessions;",
             ),
@@ -346,7 +349,7 @@ impl ChroShell {
                 "ALTER TABLE sessions ADD COLUMN note TEXT;",
             ),
             (
-                t("本番リセット", "Production reset"),
+                t("本番 DB をリセット", "Production reset"),
                 "",
                 "bun run db:reset --env prod",
             ),
@@ -397,7 +400,7 @@ impl ChroShell {
             .children(trial.verdict.as_ref().map(|v| results(v, self.locale())))
             .children(trial.error.clone().map(warning));
         section(
-            t("ルールを試す", "Try rules"),
+            t("承認ルールを試す", "Try rules"),
             t("操作は実行されません", "No action is performed"),
             None,
         )

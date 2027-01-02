@@ -42,7 +42,7 @@ impl DecisionOutcome {
     pub(super) fn verb(self, locale: Locale) -> &'static str {
         let ja = locale == Locale::Ja;
         match self {
-            Self::Approved if ja => "承認して実行",
+            Self::Approved if ja => "承認・実行済み",
             Self::Approved => "Approved and ran",
             Self::Denied if ja => "却下",
             Self::Denied => "Denied",
@@ -284,7 +284,7 @@ pub(super) fn approval_decision(locale: Locale, record: &ApprovalRecord) -> Opti
             clipped(&write.contents, DETAIL_TEXT_LIMIT),
         ));
         (
-            label("外部書き込み", "External write").to_owned(),
+            label("外部への書き込み", "External write").to_owned(),
             format!("{} · {}", write.action, write.destination),
         )
     } else if let Some(command) = input_text(input, "command") {
@@ -314,7 +314,7 @@ pub(super) fn approval_decision(locale: Locale, record: &ApprovalRecord) -> Opti
         details.push(DecisionDetail::text(label("指示", "Note"), note));
     }
     details.push(DecisionDetail::text(
-        label("要求", "Requested"),
+        label("依頼日時", "Requested"),
         record
             .created_at
             .with_timezone(&chrono::Local)
@@ -1339,7 +1339,7 @@ mod tests {
             .iter()
             .map(|detail| detail.label.as_str())
             .collect::<Vec<_>>();
-        assert_eq!(labels, ["種類", "コマンド", "理由", "指示", "要求"]);
+        assert_eq!(labels, ["種類", "コマンド", "理由", "指示", "依頼日時"]);
         assert!(decision.details[1].code);
         assert_eq!(
             approval_decision(

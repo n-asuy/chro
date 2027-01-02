@@ -1,4 +1,4 @@
-//! On-device speech recognition, microphone capture and model management.
+//! Local and remote speech recognition, microphone capture and model management.
 //!
 //! Share one [`Dictation`] across windows. Its methods run on Tokio; capture
 //! is marshalled to the macOS main queue. Subscribe before calling `start`.
@@ -15,6 +15,8 @@ pub mod model;
 mod observation;
 pub mod privacy;
 mod recognizer;
+mod remote;
+pub use remote::{encode_wav_16k_mono, RemoteProbe, RemoteSttConfig};
 pub mod segments;
 pub mod session;
 pub mod targets;

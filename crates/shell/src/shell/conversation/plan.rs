@@ -467,7 +467,7 @@ mod tests {
         let ja = activity_group_summary(&entries[..3], false, Locale::Ja).unwrap();
         assert_eq!(
             format!("{}{}", ja.detail, ja.verb),
-            "1 ファイル・2 件の検索を確認"
+            "1 ファイル・検索 2 件を確認"
         );
     }
 

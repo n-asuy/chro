@@ -34,6 +34,7 @@ pub struct ShellHost {
     backend: Rc<dyn BackendHost>,
     /// The hook the host installed, kept while a preview replaces it.
     installed_backend: Option<Rc<dyn BackendHost>>,
+    dictation: Option<Rc<dyn crate::dictation_control::DictationControlHost>>,
     preview: Option<PreviewScenario>,
 }
 
@@ -50,8 +51,20 @@ impl ShellHost {
             clock,
             backend,
             installed_backend: None,
+            dictation: None,
             preview: None,
         });
+    }
+
+    pub fn install_dictation(
+        cx: &mut App,
+        control: Rc<dyn crate::dictation_control::DictationControlHost>,
+    ) {
+        cx.global_mut::<Self>().dictation = Some(control);
+    }
+
+    pub fn dictation(cx: &App) -> Option<Rc<dyn crate::dictation_control::DictationControlHost>> {
+        cx.try_global::<Self>()?.dictation.clone()
     }
 
     /// Makes `backend` the hook every window reads and controls the resident

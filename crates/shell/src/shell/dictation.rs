@@ -1,5 +1,8 @@
 //! Native dictation controls shared by mounted composers.
+use super::accessibility::painted::PaintedNode;
 use super::*;
+use crate::accessibility::NodeState;
+use crate::dictation_control::{Endpoint, Form, KeyUpdate, Status};
 use crate::dictation_flow::{Notice, Phase, VoiceStatus};
 use gpui::FontWeight;
 use ui_core::host::{SpeechModel, VoiceCommand, VoiceEvent};
@@ -13,6 +16,19 @@ impl ChroShell {
         } else {
             en
         }
+    }
+
+    pub(super) fn dictation_languages(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        let locale = self.locale();
+        self.dictation.languages().iter().map(move |(code, label)| {
+            let name = crate::edge::language::name(code, locale);
+            let label = if name == code {
+                label.clone()
+            } else {
+                name.to_owned()
+            };
+            (code.clone(), label)
+        })
     }
 
     /// Whether this host can dictate at all.
@@ -41,6 +57,7 @@ impl ChroShell {
             return;
         }
         self.dictation.subscribed = true;
+        self.sync_connection(false, cx);
         let mut events = self.host.voice_events();
         cx.spawn(async move |shell, cx| {
             use futures::StreamExt as _;
@@ -87,6 +104,12 @@ impl ChroShell {
                 total_bytes,
                 languages,
             } => {
+                self.sync_connection(false, cx);
+                if model == SpeechModel::Installed
+                    && matches!(self.dictation.notice, Some((_, Notice::Model)))
+                {
+                    self.dictation.notice = None;
+                }
                 self.dictation.voice = Some(VoiceStatus {
                     supported,
                     model,
@@ -120,8 +143,8 @@ impl ChroShell {
             }
             VoiceEvent::Started { owner, generation } => {
                 if !own(self, &owner, generation) {
-                    // A start answered after its gesture ended.
-                    self.voice(VoiceCommand::Cancel { owner }, cx);
+                    // Every window receives this event. Only the owner may cancel
+                    // capture, and it already does so on cancellation or release.
                     return;
                 }
                 self.dictation.flow.started(generation, ShellHost::now(cx));
@@ -149,7 +172,7 @@ impl ChroShell {
                     crate::voice_reason::BUSY => Notice::Failed(
                         self.voice_text(
                             "Another gesture is using the microphone.",
-                            "別の操作でマイクを使用中です。",
+                            "ほかの操作でマイクを使っています。",
                         )
                         .into(),
                     ),
@@ -488,7 +511,7 @@ impl ChroShell {
                 icon: "circle-check",
                 tone: p::muted(),
                 title: self
-                    .voice_text("Ready. Speech stays on this Mac.", "準備完了。音声はこのMac内で処理します。")
+                    .voice_text("Ready. Speech stays on this Mac.", "音声入力を使えます。音声は外部に送信されません。")
                     .into(),
                 detail: None,
                 action: Some(self.voice_text("Remove model", "モデルを削除")),
@@ -519,7 +542,7 @@ impl ChroShell {
                 icon: "cloud-download",
                 tone: p::muted(),
                 title: self
-                    .voice_text("Download 2.52 GB to dictate on this Mac. No audio is uploaded.", "このMacで音声入力するには2.52 GBのモデルをダウンロードします。音声は送信されません。")
+                    .voice_text("Download 2.52 GB to dictate on this Mac. No audio is uploaded.", "音声入力には音声認識モデル（2.52 GB）のダウンロードが必要です。音声は外部に送信されません。")
                     .into(),
                 detail: None,
                 action: Some(self.voice_text("Download", "ダウンロード")),
@@ -536,7 +559,7 @@ impl ChroShell {
                 title: self
                     .voice_text(
                         "Microphone access is off. Allow Chro in System Settings.",
-                        "マイクへのアクセスがオフです。システム設定でChroを許可してください。",
+                        "マイクへのアクセスがオフです。システム設定で Chro にマイクの使用を許可してください。",
                     )
                     .into(),
                 detail: None,
@@ -659,6 +682,22 @@ impl ChroShell {
             .pr(px(4.))
             .rounded(px(8.))
             .bg(p::composer_tray_bg())
+            .when(matches!(notice, Notice::Model), |row| {
+                row.child(native_button(
+                    "dictation-settings",
+                    self.voice_text("Settings…", "設定…"),
+                    true,
+                    false,
+                    ui_core::ButtonVariant::Outline,
+                    cx.listener(|shell, _, _, cx| {
+                        shell.set_settings_section(
+                            crate::settings_view::SettingsSection::General,
+                            cx,
+                        );
+                        shell.open_settings(cx);
+                    }),
+                ))
+            })
             .child(dismiss)
             .into_any_element(),
         )
@@ -845,14 +884,7 @@ impl ChroShell {
                     .border_color(p::card_border_alpha(0.35))
                     .bg(p::card_bg())
                     .text_size(px(crate::settings_view::SETTINGS_ROW_TITLE_SIZE))
-                    .child(self.laid_out_for(
-                        vec!["dictation.model".into()],
-                        self.dictation_notice_row(
-                            self.voice_model_notice(),
-                            |shell, cx| shell.voice_model_action(cx),
-                            cx,
-                        ),
-                    ))
+                    .child(self.connection_settings(cx))
                     .child(
                         div()
                             .pt(px(10.))
@@ -879,7 +911,7 @@ impl ChroShell {
                                     .text_color(p::muted())
                                     .child(self.voice_text(
                                         "Automatic follows your Mac’s preferred languages.",
-                                        "自動ではMacの優先言語を使用します。",
+                                        "「自動」を選ぶと、Mac の優先言語を使います。",
                                     )),
                             ),
                     )
@@ -889,7 +921,7 @@ impl ChroShell {
                                 String::new(),
                                 self.voice_text("Automatic", "自動").to_owned(),
                             ))
-                            .chain(self.dictation.languages().iter().cloned())
+                            .chain(self.dictation_languages())
                             .map(|(code, label)| {
                                 let active = chosen.unwrap_or("") == code;
                                 let control = format!("dictation.language:{code}");
@@ -936,4 +968,502 @@ pub(super) struct NoticeContent {
     pub(super) title: String,
     pub(super) detail: Option<String>,
     pub(super) action: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+enum ConnectionAction {
+    Local,
+    Remote,
+    Clear,
+    Test,
+    Save,
+}
+
+impl ChroShell {
+    fn sync_connection(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(control) = ShellHost::dictation(cx) else {
+            return;
+        };
+        let prefs = control.preferences();
+        if !force
+            && self
+                .dictation
+                .connection
+                .as_ref()
+                .is_some_and(|f| f.draft.saved == prefs)
+        {
+            return;
+        }
+        let input = |placeholder: &'static str, masked: bool, url: bool, cx: &mut Context<Self>| {
+            let shell = cx.weak_entity();
+            let field = crate::input_chrome::build_text_input(cx, placeholder);
+            field.update(cx, |input, _| {
+                input.set_compact(true);
+                input.set_masked(masked);
+                input.set_on_change(move |value, _, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.connection_changed(url.then_some(value), cx)
+                    });
+                });
+            });
+            field
+        };
+        let form = self.dictation.connection.get_or_insert_with(|| Form {
+            draft: Default::default(),
+            url: input("", false, true, cx),
+            key: input("", true, false, cx),
+            model: input("whisper-1", false, false, cx),
+        });
+        form.draft.load(prefs);
+        let (url, model) = match &form.draft.saved.endpoint {
+            Endpoint::Remote { url, model, .. } => (url.clone(), model.clone().unwrap_or_default()),
+            Endpoint::OnDevice => Default::default(),
+        };
+        form.url
+            .update(cx, |field, cx| field.set_content(url.clone(), cx));
+        form.model
+            .update(cx, |field, cx| field.set_content(model, cx));
+        self.connection_changed(Some(&url), cx);
+    }
+
+    fn connection_changed(&mut self, url: Option<&str>, cx: &mut Context<Self>) {
+        let saved = self.voice_text(
+            "Saved (leave blank to keep)",
+            "保存済み（空欄のままなら変更しません）",
+        );
+        let Some(form) = self.dictation.connection.as_mut() else {
+            return;
+        };
+        form.draft.changed();
+        if let Some(url) = url {
+            form.draft.clear = false;
+            form.key.update(cx, |field, cx| {
+                field.set_content("", cx);
+                field.set_placeholder(
+                    if form.draft.saved.saved_key(url) {
+                        saved
+                    } else {
+                        ""
+                    },
+                    cx,
+                );
+            });
+        }
+        cx.notify();
+    }
+
+    fn connection_action(&mut self, action: ConnectionAction, cx: &mut Context<Self>) {
+        let Some(host) = ShellHost::dictation(cx) else {
+            return;
+        };
+        let Some(form) = self.dictation.connection.as_mut() else {
+            return;
+        };
+        let draft = &mut form.draft;
+        if draft.saved.env_override_url.is_some() || matches!(draft.status, Status::Saving) {
+            return;
+        }
+        let url = form.url.read(cx).content().trim().to_owned();
+        let model = form.model.read(cx).content().trim().to_owned();
+        let model = (!model.is_empty()).then_some(model);
+        let update = draft.key_update(form.key.read(cx).content());
+        draft.changed();
+        cx.notify();
+        let save = match action {
+            ConnectionAction::Remote => {
+                draft.remote = true;
+                return;
+            }
+            ConnectionAction::Local => {
+                if matches!(draft.saved.endpoint, Endpoint::OnDevice) {
+                    draft.remote = false;
+                    form.key.update(cx, |field, cx| field.set_content("", cx));
+                    return;
+                }
+                host.save_on_device()
+            }
+            ConnectionAction::Clear => {
+                draft.clear = true;
+                form.key.update(cx, |field, cx| {
+                    field.set_content("", cx);
+                    field.set_placeholder("", cx);
+                });
+                return;
+            }
+            ConnectionAction::Test => {
+                let use_saved = matches!(update, KeyUpdate::Keep) && draft.saved.saved_key(&url);
+                let key = if let KeyUpdate::Replace(key) = update {
+                    Some(key)
+                } else {
+                    None
+                };
+                let check = host.probe(url, model, key, use_saved);
+                let generation = draft.generation;
+                draft.status = Status::Checking;
+                cx.spawn(async move |shell, cx| {
+                    let result = check.await.map_err(|e| e.to_string());
+                    let _ = shell.update(cx, |shell, cx| {
+                        if let Some(form) = &mut shell.dictation.connection {
+                            form.draft.checked(generation, result);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
+            ConnectionAction::Save => host.save_remote(url, model, update),
+        };
+        draft.status = Status::Saving;
+        cx.spawn(async move |shell, cx| {
+            let result = save.await;
+            let _ = shell.update(cx, |shell, cx| {
+                if let Err(error) = result {
+                    if let Some(form) = &mut shell.dictation.connection {
+                        form.draft.status = Status::Failed(error.to_string());
+                    }
+                } else {
+                    // Clear the secret even if only its value changed. Keep the
+                    // generation counter so older probes cannot match a new edit.
+                    shell.sync_connection(true, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn connection_settings(&self, cx: &mut Context<Self>) -> AnyElement {
+        use ConnectionAction::*;
+        let form = self.dictation.connection.as_ref();
+        let remote = form.is_some_and(|f| f.draft.remote);
+        let t = |en, ja| self.voice_text(en, ja);
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .text_size(px(crate::settings_view::SETTINGS_DESCRIPTION_SIZE));
+        let line = |id: &'static str, text: String| {
+            self.accessible(
+                id,
+                PaintedNode::text(text.clone()),
+                div().text_color(p::muted()).child(text),
+            )
+        };
+        if let Some(form) = form {
+            let draft = &form.draft;
+            if draft.saved.env_override_url.is_some() {
+                panel = panel.child(line(
+                    "dictation.override",
+                    t(
+                        "Using the endpoint from CHRO_STT_URL.",
+                        "環境変数 CHRO_STT_URL の接続先を使用中です。",
+                    )
+                    .into(),
+                ));
+                return self.accessible_scope("dictation", panel, cx);
+            }
+            if matches!(draft.status, Status::Saving) {
+                return self.accessible_scope(
+                    "dictation",
+                    line("dictation.saving", t("Saving…", "保存中…").into()),
+                    cx,
+                );
+            }
+            if remote {
+                form.url.update(cx, |input, cx| {
+                    input.set_placeholder(
+                        t(
+                            "https://example.com/v1 or ssh://host:8791",
+                            "https://example.com/v1 または ssh://host:8791",
+                        ),
+                        cx,
+                    )
+                });
+            }
+            let button =
+                |id: &'static str, label: &'static str, action: ConnectionAction, primary: bool| {
+                    let busy = matches!(action, Test) && matches!(draft.status, Status::Checking);
+                    self.accessible(
+                        id,
+                        PaintedNode::button(label, move |shell, _, cx| {
+                            shell.connection_action(action, cx)
+                        })
+                        .state(NodeState {
+                            selected: primary && matches!(action, Local | Remote),
+                            busy,
+                            disabled: busy,
+                            ..Default::default()
+                        }),
+                        native_button(
+                            id,
+                            label,
+                            true,
+                            busy,
+                            if primary {
+                                ui_core::ButtonVariant::Primary
+                            } else {
+                                ui_core::ButtonVariant::Outline
+                            },
+                            cx.listener(move |shell, _, _, cx| shell.connection_action(action, cx)),
+                        ),
+                    )
+                };
+            panel = panel.child(
+                div()
+                    .flex()
+                    .gap(px(4.))
+                    .child(button(
+                        "dictation.local",
+                        t("This Mac", "この Mac"),
+                        Local,
+                        !remote,
+                    ))
+                    .child(button(
+                        "dictation.remote",
+                        t("Remote server", "リモートサーバー"),
+                        Remote,
+                        remote,
+                    )),
+            );
+            if remote {
+                let description = t(
+                    "Connect to an OpenAI-compatible transcription endpoint (http://, https://, or ssh://host:port). No 2.52 GB download required.",
+                    "OpenAI 互換の文字起こしエンドポイント（http://、https://、ssh://host:port）に接続します。2.52 GB のモデルは不要です。",
+                );
+                panel = panel.child(line("dictation.description", description.into()));
+                let url = form.url.read(cx).content();
+                let saved = draft.saved.saved_key(url) && !draft.clear;
+                for (id, label, field) in [
+                    ("dictation.url", t("Endpoint URL", "接続先 URL"), &form.url),
+                    (
+                        "dictation.key",
+                        t("API key (optional)", "シークレット（任意）"),
+                        &form.key,
+                    ),
+                    (
+                        "dictation.name",
+                        t("Model (optional)", "モデル名（任意）"),
+                        &form.model,
+                    ),
+                ] {
+                    let secret = id == "dictation.key";
+                    let focus = field.clone();
+                    let edit = field.clone();
+                    let value = if secret { "" } else { field.read(cx).content() };
+                    let node = PaintedNode::text_input(
+                        label,
+                        value,
+                        move |_, window, cx| window.focus(&focus.read(cx).focus_handle(), cx),
+                        move |shell, value, _, cx| {
+                            edit.update(cx, |field, cx| field.set_content(value.clone(), cx));
+                            shell.connection_changed(
+                                (id == "dictation.url").then_some(value.as_str()),
+                                cx,
+                            );
+                        },
+                    );
+                    let input = self.accessible(
+                        id,
+                        node,
+                        input_chrome(field, cx)
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.))
+                            .flex()
+                            .items_center()
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .border_1()
+                            .border_color(p::card_border())
+                            .bg(p::control_knob())
+                            .child(field.clone()),
+                    );
+                    let input = if secret {
+                        self.accessible_scope("dictation.password", input, cx)
+                    } else {
+                        input
+                    };
+                    panel = panel.child(div().flex().flex_col().gap(px(4.)).child(label).child(
+                        div().flex().items_center().gap(px(8.)).child(input).when(
+                            secret && saved,
+                            |row| {
+                                row.child(button(
+                                    "dictation.clear",
+                                    t("Clear key", "キーを削除"),
+                                    Clear,
+                                    false,
+                                ))
+                            },
+                        ),
+                    ));
+                }
+                panel = panel.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(button(
+                            "dictation.test",
+                            t("Test connection", "接続を確認"),
+                            Test,
+                            false,
+                        ))
+                        .child(button("dictation.save", t("Save", "保存"), Save, true)),
+                );
+                let message = match &draft.status {
+                    Status::Checked(check) => {
+                        let ms = check.latency_ms;
+                        let mut text = if self.locale() == Locale::Ja {
+                            format!("接続できました（{ms} ms）")
+                        } else {
+                            format!("Connected ({ms} ms)")
+                        };
+                        if let Some(detail) = &check.detail {
+                            text.push(' ');
+                            text.push_str(detail);
+                        }
+                        Some(text)
+                    }
+                    Status::Failed(error) => Some(error.clone()),
+                    Status::Checking => Some(t("Testing connection…", "接続を確認中…").into()),
+                    _ if draft.clear && form.key.read(cx).content().trim().is_empty() => Some(t("Save to remove the key.", "保存するとキーを削除します。").into()),
+                    _ if draft.saved.remote_active => Some(t(
+                        "Ready to dictate with the remote server.",
+                        "リモートサーバーで音声入力を使えます。",
+                    ).into()),
+                    _ if matches!(draft.saved.endpoint, Endpoint::Remote { .. }) => Some(t(
+                        "Remote dictation is unavailable. Check the endpoint and API key.",
+                        "リモートサーバーを使えません。接続先とシークレットを確認してください。",
+                    ).into()),
+                    _ => None,
+                };
+                if let Some(text) = message {
+                    panel = panel.child(line("dictation.result", text));
+                }
+            }
+        }
+        if !remote {
+            panel = panel.child(self.laid_out_for(
+                vec!["dictation.model".into()],
+                self.dictation_notice_row(
+                    self.voice_model_notice(),
+                    |shell, cx| shell.voice_model_action(cx),
+                    cx,
+                ),
+            ));
+        }
+        self.accessible_scope("dictation", panel, cx)
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+    use crate::dictation_control::{DictationControlHost, Preferences, RemoteCheckResult};
+    use crate::shell::{host::ManualClock, test_host::open_window};
+    use std::{cell::RefCell, rc::Rc};
+    use ui_core::host::HostFuture;
+
+    #[derive(Default)]
+    struct MemoryHost(RefCell<Preferences>);
+
+    impl DictationControlHost for MemoryHost {
+        fn preferences(&self) -> Preferences {
+            self.0.borrow().clone()
+        }
+        fn probe(
+            &self,
+            url: String,
+            _model: Option<String>,
+            key: Option<String>,
+            saved: bool,
+        ) -> HostFuture<RemoteCheckResult> {
+            assert_eq!(url, "ssh://box:8791");
+            assert!(!saved && key.is_none());
+            Box::pin(async {
+                Ok(RemoteCheckResult {
+                    latency_ms: 42,
+                    detail: None,
+                })
+            })
+        }
+        fn save_on_device(&self) -> HostFuture<()> {
+            self.0.replace(Preferences::default());
+            Box::pin(async { Ok(()) })
+        }
+        fn save_remote(
+            &self,
+            url: String,
+            model: Option<String>,
+            update: KeyUpdate,
+        ) -> HostFuture<()> {
+            assert!(matches!(update, KeyUpdate::Keep));
+            self.0.replace(Preferences {
+                endpoint: Endpoint::Remote {
+                    url,
+                    model,
+                    has_api_key: false,
+                },
+                remote_active: true,
+                env_override_url: None,
+            });
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[gpui::test]
+    fn testing_a_candidate_does_not_save_it_and_switching_back_restores_local(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (shell, mut cx) = open_window(Rc::new(ManualClock::new()), Default::default(), cx);
+        let host = Rc::new(MemoryHost::default());
+        cx.update(|_, cx| {
+            ShellHost::install_dictation(cx, host.clone());
+            shell.update(cx, |shell, cx| {
+                shell.sync_connection(false, cx);
+                shell.connection_action(ConnectionAction::Remote, cx);
+                let form = shell.dictation.connection.as_ref().unwrap();
+                assert!(form.draft.remote);
+                form.url
+                    .update(cx, |field, cx| field.set_content("ssh://box:8791", cx));
+                shell.connection_action(ConnectionAction::Test, cx);
+                assert!(matches!(
+                    shell.dictation.connection.as_ref().unwrap().draft.status,
+                    Status::Checking
+                ));
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(host.preferences().endpoint, Endpoint::OnDevice);
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                assert!(matches!(
+                    shell.dictation.connection.as_ref().unwrap().draft.status,
+                    Status::Checked(_)
+                ));
+                shell.connection_action(ConnectionAction::Save, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert!(host.preferences().remote_active);
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.connection_action(ConnectionAction::Local, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(host.preferences().endpoint, Endpoint::OnDevice);
+        cx.update(|_, cx| {
+            assert!(
+                !shell
+                    .read(cx)
+                    .dictation
+                    .connection
+                    .as_ref()
+                    .unwrap()
+                    .draft
+                    .remote
+            )
+        });
+    }
 }

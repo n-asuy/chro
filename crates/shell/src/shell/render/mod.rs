@@ -99,6 +99,13 @@ fn tooltip_arrow(placement: ui_core::TooltipPlacement) -> AnyElement {
 }
 
 impl ChroShell {
+    pub(super) fn ui_label(&self, en: &'static str, ja: &'static str) -> &'static str {
+        match self.locale() {
+            Locale::Ja => ja,
+            Locale::En => en,
+        }
+    }
+
     pub(super) fn render_failure_view(
         &self,
         failure: RenderFailure,
@@ -1502,7 +1509,9 @@ impl ChroShell {
             .text_size(px(14.0))
             .line_height(px(17.5));
         let title = if task.title.is_empty() {
-            title.text_color(untitled).document_child("Untitled")
+            title
+                .text_color(untitled)
+                .document_child(self.ui_label("Untitled", "無題"))
         } else {
             title.document_child(task.title.clone())
         };
@@ -1801,7 +1810,10 @@ impl ChroShell {
                                 .py(px(8.0))
                                 .text_size(px(11.5))
                                 .text_color(p::muted())
-                                .document_child("No recent projects"),
+                                .document_child(self.ui_label(
+                                    "No recent projects",
+                                    "最近開いたプロジェクトはありません",
+                                )),
                         )
                     })
                     .document_child(
@@ -1849,9 +1861,9 @@ impl ChroShell {
                                 },
                             ))
                             .document_child(icon("plus", 14.0, p::muted()))
-                            .document_child(
-                                div().text_size(px(12.0)).document_child("New workspace"),
-                            ),
+                            .document_child(div().text_size(px(12.0)).document_child(
+                                self.ui_label("New workspace", "新しいワークスペース"),
+                            )),
                     )
                     .when_some(self.project_open_error.clone(), |menu, error| {
                         menu.document_child(
@@ -2229,13 +2241,15 @@ impl ChroShell {
         for (index, action) in actions.iter().copied().enumerate() {
             let label = match action {
                 TabMenuAction::Close => self.text(T::CommandPaletteCloseAction),
-                TabMenuAction::CloseOthers => "Close Others",
-                TabMenuAction::CloseToRight => "Close to Right",
+                TabMenuAction::CloseOthers => self.ui_label("Close Others", "ほかのタブを閉じる"),
+                TabMenuAction::CloseToRight => {
+                    self.ui_label("Close to Right", "右側のタブを閉じる")
+                }
                 TabMenuAction::Rename => self.text(T::RenameSession),
                 TabMenuAction::TogglePin if menu.pinned => self.text(T::UnpinSession),
                 TabMenuAction::TogglePin => self.text(T::PinSession),
-                TabMenuAction::SplitRight => "Split Right",
-                TabMenuAction::SplitDown => "Split Down",
+                TabMenuAction::SplitRight => self.ui_label("Split Right", "右に分割"),
+                TabMenuAction::SplitDown => self.ui_label("Split Down", "下に分割"),
             };
             items.push(self.tab_menu_item(label, action, index, menu.active_index == index, cx));
             if action.ends_group() && index + 1 < actions.len() {
@@ -2312,7 +2326,10 @@ impl ChroShell {
         let remove = sidebar_project_menu_item(
             "sidebar-project-remove",
             "x",
-            "Remove project from sidebar",
+            self.ui_label(
+                "Remove project from sidebar",
+                "サイドバーからプロジェクトを削除",
+            ),
             menu.active_index == 1,
             cx.surface_listener(|shell, hovered: &bool, _window, cx| {
                 if *hovered {
@@ -2615,7 +2632,7 @@ impl ChroShell {
                                     session_menu_row(
                                         SharedString::from(format!("session-menu-open-in-{index}")),
                                         Some(open_in_app_icon(option.icon, 16.0)),
-                                        option.label.into(),
+                                        option.display_label(self.locale()).into(),
                                         selected(index),
                                         false,
                                         hover,
@@ -2959,7 +2976,7 @@ impl ChroShell {
             self.show_toast(self.text(T::WorkspaceNotSetError).into(), true, cx);
             return;
         };
-        let label = option.label;
+        let label = option.display_label(self.locale());
         self.open_in_application(
             path.to_string_lossy().into_owned(),
             option.id,
@@ -3445,7 +3462,11 @@ impl ChroShell {
                                     }
                                 },
                             ))
-                            .tooltip_text(cx, "Agent status", 120)
+                            .tooltip_text(
+                                cx,
+                                self.ui_label("Agent status", "エージェントの状態"),
+                                120,
+                            )
                             .document_child(
                                 canvas(
                                     {
@@ -3523,9 +3544,9 @@ impl ChroShell {
                                     || self.workspace.chrome.right_dock.collapsed
                                     || self.workspace.chrome.right_dock.active_panel.is_none()
                                 {
-                                    "Open right panel"
+                                    self.ui_label("Open right panel", "右パネルを開く")
                                 } else {
-                                    "Close right panel"
+                                    self.ui_label("Close right panel", "右パネルを閉じる")
                                 },
                                 cx,
                             ),
@@ -3576,7 +3597,7 @@ impl ChroShell {
                 .gap(px(7.0))
                 .text_size(px(12.0))
                 .text_color(p::muted())
-                .document_child("Probing CLIs…")
+                .document_child(self.ui_label("Probing CLIs…", "CLI を確認中…"))
                 .into_any_element()]
         } else {
             vec![div()
@@ -3584,7 +3605,7 @@ impl ChroShell {
                 .py(px(12.0))
                 .text_size(px(12.0))
                 .text_color(p::muted())
-                .document_child("No data.")
+                .document_child(self.ui_label("No data.", "データがありません"))
                 .into_any_element()]
         };
 
@@ -3630,7 +3651,9 @@ impl ChroShell {
                                         .px(px(8.0))
                                         .text_size(px(12.0))
                                         .font_weight(gpui::FontWeight::MEDIUM)
-                                        .document_child("Agent status")
+                                        .document_child(
+                                            self.ui_label("Agent status", "エージェントの状態"),
+                                        )
                                         .document_child(
                                             self.laid_out_for(
                                                 vec!["cli-status.refresh".into()],
@@ -4277,7 +4300,7 @@ impl ChroShell {
                                         .to_owned();
                                     let diagnostics = preview
                                         .get("diagnostics")
-                                        .map_or("not attached", |_| "backend state only");
+                                        .map_or(self.ui_label("not attached", "添付なし"), |_| self.ui_label("backend state only", "バックエンドの状態のみ"));
                                     form.document_child(
                                         div()
                                             .id("feedback-payload-preview")
@@ -4288,11 +4311,13 @@ impl ChroShell {
                                             .text_size(px(9.5))
                                             .line_height(px(14.0))
                                             .text_color(p::muted())
-                                            .document_child("Payload preview")
-                                            .document_child(format!(
-                                                "category: {category} · app: {version} · platform: {platform} · diagnostics: {diagnostics}"
-                                            ))
-                                            .document_child("message: exactly the text shown above"),
+                                            .document_child(self.ui_label("Payload preview", "送信内容の確認"))
+                                            .document_child(if self.locale() == Locale::Ja {
+                                                format!("分類 {category} · アプリ {version} · 環境 {platform} · 診断情報 {diagnostics}")
+                                            } else {
+                                                format!("category: {category} · app: {version} · platform: {platform} · diagnostics: {diagnostics}")
+                                            })
+                                            .document_child(self.ui_label("message: exactly the text shown above", "メッセージは上の内容のまま送信します")),
                                     )
                                 })
                                 .when_some(self.feedback_error.clone(), |form, error| {
@@ -4403,12 +4428,13 @@ impl ChroShell {
         use crate::onboarding::{CapabilityAction, OnboardingStep};
         let on_capabilities = state.step == OnboardingStep::Capabilities;
         let capability_actions = self.onboarding_capability_actions();
-        let cli_error = self
-            .agents
-            .read(cx)
-            .install_status()
-            .error()
-            .map(|error| format!("CLI detection failed: {error}"));
+        let cli_error = self.agents.read(cx).install_status().error().map(|error| {
+            if self.locale() == Locale::Ja {
+                format!("CLI を検出できませんでした（{error}）")
+            } else {
+                format!("CLI detection failed: {error}")
+            }
+        });
         let project_error = self
             .settings_state
             .onboarding
@@ -4565,7 +4591,11 @@ impl ChroShell {
                                 .rounded(px(3.0))
                                 .cursor_pointer()
                                 .hover(|style| style.text_color(p::text()))
-                                .tooltip_text(cx, "chro releases", ui_core::MOTION.tooltip_delay)
+                                .tooltip_text(
+                                    cx,
+                                    self.ui_label("chro releases", "chro のリリース一覧"),
+                                    ui_core::MOTION.tooltip_delay,
+                                )
                                 .on_click(cx.surface_listener(|shell, _, _, cx| {
                                     shell.open_external_url(&server_contract::releases_url(), cx)
                                 }))
@@ -4577,7 +4607,11 @@ impl ChroShell {
                         div()
                             .text_size(px(11.0))
                             .text_color(p::muted())
-                            .document_child(format!("server {}", status.server_version)),
+                            .document_child(if self.locale() == Locale::Ja {
+                                format!("サーバー {}", status.server_version)
+                            } else {
+                                format!("server {}", status.server_version)
+                            }),
                     ),
             )
             .document_child(
@@ -4621,9 +4655,9 @@ impl ChroShell {
         let homepage = homepage.map(str::to_string);
         let version = status.version.clone().unwrap_or_else(|| {
             if status.found {
-                "version n/a".into()
+                self.ui_label("version n/a", "バージョン不明").into()
             } else {
-                "not found".into()
+                self.ui_label("not found", "見つかりません").into()
             }
         });
         let mut details = Vec::new();
@@ -5352,9 +5386,11 @@ impl ChroShell {
                 .text_size(px(12.0))
                 .line_height(px(20.0))
                 .text_color(p::quiet_text())
-                .document_child(backend_protocol::relative_time(
-                    task.updated_at,
-                    self.utc_now(),
+                .document_child(ui_core::i18n::format_relative_time(
+                    self.locale(),
+                    self.utc_now().timestamp_millis(),
+                    task.updated_at.timestamp_millis(),
+                    ui_core::i18n::RelativeTimeStyle::Compact,
                 ))
                 .into_any_element()
         } else {
@@ -6325,7 +6361,7 @@ impl ChroShell {
                     // instead sends this whole subtree through a zero-width
                     // sizing pass, and a text layout inside a nested
                     // `flex_1 + min_w_0` column keeps the wraps it shaped during
-                    // that pass — Markdown list rows then paint one character
+                    // that pass. Markdown list rows then paint one character
                     // per line, on top of the rows below them.
                     .relative()
                     .flex()
@@ -6705,15 +6741,20 @@ impl ChroShell {
         let body = expanded.then(|| {
             if is_image {
                 let content = match scope {
-                    _ if entry.diff.change == backend_protocol::DiffChangeKind::Deleted => div()
-                        .py(px(32.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.0))
-                        .text_color(p::muted())
-                        .document_child("Binary file deleted.")
-                        .into_any_element(),
+                    _ if entry.diff.change == backend_protocol::DiffChangeKind::Deleted => {
+                        div()
+                            .py(px(32.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(p::muted())
+                            .document_child(self.ui_label(
+                                "Binary file deleted.",
+                                "バイナリファイルを削除しました。",
+                            ))
+                            .into_any_element()
+                    }
                     _ => crate::services::backend::resource_path(|origin| {
                         backend_protocol::client::scoped_binary_file_url(origin, scope, &entry.path)
                     })
@@ -6787,16 +6828,24 @@ impl ChroShell {
                     let message = match policy {
                         crate::diff_model::DiffRenderPolicy::Equal => {
                             if entry.diff.change == backend_protocol::DiffChangeKind::Renamed {
-                                "File renamed with no content changes."
+                                self.ui_label(
+                                    "File renamed with no content changes.",
+                                    "ファイル名のみ変更しました。",
+                                )
                             } else {
-                                "No content changes to display."
+                                self.ui_label(
+                                    "No content changes to display.",
+                                    "内容に変更はありません。",
+                                )
                             }
                         }
-                        crate::diff_model::DiffRenderPolicy::Binary => "Binary file changed.",
+                        crate::diff_model::DiffRenderPolicy::Binary => self
+                            .ui_label("Binary file changed.", "バイナリファイルを変更しました。"),
                         crate::diff_model::DiffRenderPolicy::Omitted
-                        | crate::diff_model::DiffRenderPolicy::TooLarge => {
-                            "Content omitted due to file size. Open in editor to view."
-                        }
+                        | crate::diff_model::DiffRenderPolicy::TooLarge => self.ui_label(
+                            "Content omitted due to file size. Open in editor to view.",
+                            "ファイルが大きいため内容を省略しました。エディタで開いてください。",
+                        ),
                         crate::diff_model::DiffRenderPolicy::Inline(_) => unreachable!(),
                     };
                     div()
@@ -6866,7 +6915,7 @@ impl ChroShell {
                             div()
                                 .text_size(px(11.0))
                                 .text_color(p::muted())
-                                .document_child("Binary"),
+                                .document_child(self.ui_label("Binary", "バイナリ")),
                         )
                     })
                     .when(!is_image, |header| {
@@ -6980,11 +7029,15 @@ impl ChroShell {
                             .gap(px(9.0))
                             .text_size(px(11.0))
                             .text_color(p::muted())
-                            .document_child(format!(
-                                "{} file{} changed",
-                                diffs.len(),
-                                if diffs.len() == 1 { "" } else { "s" }
-                            ))
+                            .document_child(if self.locale() == Locale::Ja {
+                                format!("変更したファイル {} 件", diffs.len())
+                            } else {
+                                format!(
+                                    "{} file{} changed",
+                                    diffs.len(),
+                                    if diffs.len() == 1 { "" } else { "s" }
+                                )
+                            })
                             .document_child(
                                 div()
                                     .text_color(p::added())
@@ -7027,12 +7080,12 @@ impl ChroShell {
                             }))
                             .document_child(if all_collapsed {
                                 if diffs.len() > 20 {
-                                    "Expand First 20"
+                                    self.ui_label("Expand First 20", "先頭の 20 件を展開")
                                 } else {
-                                    "Expand All"
+                                    self.ui_label("Expand All", "すべて展開")
                                 }
                             } else {
-                                "Collapse All"
+                                self.ui_label("Collapse All", "すべて折りたたむ")
                             }),
                     )
                     .document_child(
@@ -7107,7 +7160,11 @@ impl ChroShell {
                         .bg(p::error_bg())
                         .text_size(px(11.0))
                         .text_color(p::error_text())
-                        .document_child(format!("Live diff disconnected: {error}")),
+                        .document_child(if self.locale() == Locale::Ja {
+                            format!("差分の自動更新が止まりました（{error}）")
+                        } else {
+                            format!("Live diff disconnected: {error}")
+                        }),
                 )
             })
             .document_child(
@@ -7432,25 +7489,26 @@ impl ChroShell {
                 .map(IntoElement::into_any_element)
                 .unwrap_or_else(|| {
                     self.resource_empty_state(
-                        "Terminal unavailable",
-                        "The terminal session could not be restored",
-                        "Close this tab and open a new terminal from Home or the command palette.",
+                        self.ui_label("Terminal unavailable", "ターミナルを使えません"),
+                        self.ui_label("The terminal session could not be restored", "ターミナルのセッションを復元できませんでした"),
+                        self.ui_label("Close this tab and open a new terminal from Home or the command palette.", "このタブを閉じて、ホームまたはコマンドパレットから新しいターミナルを開いてください。"),
                     )
                 }),
             Some(TabKind::Skills) => self.skills_panel_content(cx),
             Some(TabKind::Automations) => self.automations_panel(cx),
             Some(TabKind::Gallery { task_run_id }) => self.gallery_content(*task_run_id, cx),
             Some(TabKind::Recovery { original_type, .. }) => self.resource_empty_state(
-                "Unavailable tab",
+                self.ui_label("Unavailable tab", "表示できないタブ"),
                 original_type,
-                "The saved tab type is unknown to this build. It remains open so it can be recovered or closed.",
+                self.ui_label("The saved tab type is unknown to this build. It remains open so it can be recovered or closed.", "このバージョンでは、保存したタブの種類を認識できません。後で復元または閉じられるよう、タブは開いたままにしています。"),
             ),
             None => {
-                let detail = format!(
-                    "Open a new session with the plus button or {}.",
-                    secondary_shortcut("N")
-                );
-                self.resource_empty_state("Empty pane", "No tab is open", &detail)
+                let detail = if self.locale() == Locale::Ja {
+                    format!("＋ボタンまたは {} で新しいセッションを開けます。", secondary_shortcut("N"))
+                } else {
+                    format!("Open a new session with the plus button or {}.", secondary_shortcut("N"))
+                };
+                self.resource_empty_state(self.ui_label("Empty pane", "空のペイン"), self.ui_label("No tab is open", "開いているタブはありません"), &detail)
             }
         }
     }

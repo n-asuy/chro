@@ -79,8 +79,8 @@ fn newest_first<'a>(issues: impl Iterator<Item = &'a ProjectIssue>) -> Vec<&'a P
     issues
 }
 
-/// The picker's two sections. An issue is listed once: under 自分に割り当て
-/// when it is assigned to the signed-in account, otherwise under 最近更新.
+/// The picker's two sections. An issue is listed once: under 自分の担当
+/// when it is assigned to the signed-in account, otherwise under 最近更新された課題.
 #[derive(Debug, Default, PartialEq)]
 pub struct PickerSections<'a> {
     pub assigned: Vec<&'a ProjectIssue>,
@@ -292,7 +292,7 @@ pub fn account_summary(
         (IssueProvider::Github, true, true) => format!("gh で認証済み · {label}"),
         (IssueProvider::Github, true, false) => format!("Signed in with gh · {label}"),
         (IssueProvider::Github, false, true) => {
-            "gh にログインしていません · ターミナルで gh auth login を実行".into()
+            "gh にログインしていません。ターミナルで gh auth login を実行してください。".into()
         }
         (IssueProvider::Github, false, false) => {
             "Not signed in to gh · run gh auth login in a terminal".into()
@@ -334,10 +334,10 @@ impl AccountFormError {
             Self::SiteRequired if ja => "サイト URL を入力してください。",
             Self::SiteRequired => "Enter the site URL.",
             Self::SiteNotHttps if ja => {
-                "サイト URL は https://example.atlassian.net の形で入力してください。"
+                "サイト URL は https://example.atlassian.net の形式で入力してください。"
             }
             Self::SiteNotHttps => "Enter the site URL as https://example.atlassian.net.",
-            Self::EmailInvalid if ja => "メールアドレスを入力してください。",
+            Self::EmailInvalid if ja => "正しいメールアドレスを入力してください。",
             Self::EmailInvalid => "Enter the email address.",
         }
     }

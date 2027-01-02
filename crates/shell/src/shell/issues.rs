@@ -99,13 +99,13 @@ impl AccountField {
     fn help(self, ja: bool) -> Option<&'static str> {
         Some(match (self, ja) {
             (Self::SlackAppToken, true) => {
-                "Basic Information › App-Level Tokens で connections:write を付けて作成します。"
+                "Basic Information の App-Level Tokens で connections:write 権限を付けて作成します。"
             }
             (Self::SlackAppToken, false) => {
                 "Create one with connections:write under Basic Information › App-Level Tokens."
             }
             (Self::SlackBotToken, true) => {
-                "Install App で発行されます。ワークスペース名を自動で検出し、承認後のスレッド返信にも使います。"
+                "Install App で発行されるトークンです。ワークスペース名の自動検出と、承認後のスレッドへの返信に使います。"
             }
             (Self::SlackBotToken, false) => {
                 "Issued under Install App. Finds the workspace name and posts thread replies after approval."
@@ -1223,7 +1223,7 @@ impl ChroShell {
         let mut index = 0;
         if !sections.assigned.is_empty() {
             rows.push(section_title(if ja {
-                "自分に割り当て"
+                "自分の担当"
             } else {
                 "Assigned to you"
             }));
@@ -1234,7 +1234,7 @@ impl ChroShell {
         }
         if !sections.recent.is_empty() {
             rows.push(section_title(if ja {
-                "最近更新"
+                "最近更新された課題"
             } else {
                 "Recently updated"
             }));
@@ -1247,7 +1247,7 @@ impl ChroShell {
             let message = match (loading, issues.is_empty(), ja) {
                 (true, _, true) => "課題を読み込んでいます…",
                 (true, _, false) => "Loading issues…",
-                (false, true, true) => "連携中のアカウントに課題がありません。設定 › 接続 で GitHub・Linear・Jira を連携できます。",
+                (false, true, true) => "接続済みのアカウントに課題はありません。「設定」の「接続」で GitHub、Linear、Jira と連携できます。",
                 (false, true, false) => "No issues from connected accounts. Connect GitHub, Linear or Jira in Settings › Connections.",
                 (false, false, true) => "一致する課題がありません。",
                 (false, false, false) => "No matching issues.",
@@ -1345,7 +1345,7 @@ impl ChroShell {
                     .child(footer_action(
                         "⏎".into(),
                         if ja {
-                            "コンポーザに挿入"
+                            "入力欄に追加"
                         } else {
                             "Add to composer"
                         },
@@ -1395,7 +1395,7 @@ impl ChroShell {
         connections_section(
             if ja { "アカウント" } else { "Accounts" },
             if ja {
-                "課題連携のアカウントと、自動実行トリガーおよび承認後の返信に使う Slack。キーとトークンはこの Mac のキーチェーンに保存されます。"
+                "課題を取得するアカウントと、自動実行の開始や承認後の返信に使う Slack を設定します。キーとトークンはこの Mac のキーチェーンに保存されます。"
             } else {
                 "Issue tracker accounts, and the Slack workspaces used as automation triggers and for replies after approval. Keys and tokens are stored in this Mac's keychain."
             },
@@ -1477,7 +1477,7 @@ impl ChroShell {
         let connectors = &self.automations.connectors;
         let error = connectors.slack_error().map(|_| {
             if ja {
-                "Slack の接続を読み込めませんでした。"
+                "接続済みの Slack ワークスペースを取得できませんでした。"
             } else {
                 "Could not load the Slack workspaces."
             }
@@ -1491,7 +1491,7 @@ impl ChroShell {
                 line: match (loading, ja) {
                     (true, true) => "確認中…",
                     (true, false) => "Checking…",
-                    (false, true) => "未接続 · Socket Mode のため公開 URL は不要",
+                    (false, true) => "未接続 · Socket Mode では公開 URL は不要です",
                     (false, false) => "Not connected · Socket Mode needs no public URL",
                 }
                 .into(),
@@ -1589,7 +1589,7 @@ impl ChroShell {
             ),
             (AccountKind::Issue(_), true) => (
                 "Linear を接続",
-                "Linear の 設定 › API で作成した個人 API キーを入力します。",
+                "Linear の「設定」から「API」を開き、そこで作成した個人 API キーを入力します。",
             ),
             (AccountKind::Issue(_), false) => (
                 "Connect Linear",

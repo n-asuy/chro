@@ -19,6 +19,7 @@ pub mod color_picker;
 pub mod deep_link;
 pub mod developer_events;
 pub mod diagnostic_text;
+pub mod dictation_control;
 pub mod dictation_flow;
 pub mod diff_model;
 pub mod directory_tree;

@@ -163,6 +163,10 @@ impl TrayManager {
             || self.snapshot.status != snapshot.status
         {
             self.icon.set_icon(Some(icon_for(&snapshot)?))?;
+        }
+        if self.snapshot.task_count != snapshot.task_count
+            || self.snapshot.locale != snapshot.locale
+        {
             self.icon.set_tooltip(Some(tooltip_for(&snapshot)))?;
         }
         if self.snapshot.menu_differs(&snapshot) {
@@ -478,10 +482,12 @@ fn build_menu(snapshot: &TraySnapshot) -> Result<Menu> {
 }
 
 fn tooltip_for(snapshot: &TraySnapshot) -> String {
-    if snapshot.task_count > 0 {
-        format!("Agent タスク実行中: {} 件", snapshot.task_count)
-    } else {
-        "Agent タスクは実行中なし".to_owned()
+    match (snapshot.locale, snapshot.task_count) {
+        (Locale::Ja, 0) => "実行中のタスクはありません".into(),
+        (Locale::Ja, count) => format!("タスクを {} 件実行中", count),
+        (Locale::En, 0) => "No running tasks".into(),
+        (Locale::En, 1) => "1 running task".into(),
+        (Locale::En, count) => format!("{count} running tasks"),
     }
 }
 
@@ -616,14 +622,14 @@ mod tests {
 
     #[test]
     fn tooltip_and_badge_labels_match_original_boundaries() {
-        assert_eq!(
-            tooltip_for(&TraySnapshot::single("Chro", TrayStatus::Connected, 0)),
-            "Agent タスクは実行中なし"
-        );
-        assert_eq!(
-            tooltip_for(&TraySnapshot::single("Chro", TrayStatus::Connected, 3)),
-            "Agent タスク実行中: 3 件"
-        );
+        let mut snapshot = TraySnapshot::single("Chro", TrayStatus::Connected, 0);
+        assert_eq!(tooltip_for(&snapshot), "No running tasks");
+        snapshot.locale = Locale::Ja;
+        assert_eq!(tooltip_for(&snapshot), "実行中のタスクはありません");
+        snapshot.task_count = 3;
+        assert_eq!(tooltip_for(&snapshot), "タスクを 3 件実行中");
+        snapshot.locale = Locale::En;
+        assert_eq!(tooltip_for(&snapshot), "3 running tasks");
         assert_eq!(badge_label(99), "99");
         assert_eq!(badge_label(100), "99+");
         assert_eq!(badge_label(999), "99+");

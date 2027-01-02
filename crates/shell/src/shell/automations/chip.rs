@@ -115,7 +115,7 @@ impl ChroShell {
                     false,
                 ),
                 (
-                    localized(locale, "1 回の実行上限", "Limit per run"),
+                    localized(locale, "1 回あたりの実行上限", "Limit per run"),
                     match locale {
                         Locale::Ja => format!(
                             "{} 分 · {} ターン",

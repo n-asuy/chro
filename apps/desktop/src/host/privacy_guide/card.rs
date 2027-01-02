@@ -28,9 +28,9 @@ const DRAG_THRESHOLD: f32 = 3.0;
 fn instruction(locale: Locale) -> (String, Range<usize>) {
     let (before, list, after) = match locale {
         Locale::Ja => (
-            "上のリストにドラッグして「",
+            "Chro を上のリストにドラッグして「",
             "画面収録とシステムオーディオ録音",
-            "」を許可",
+            "」を許可してください",
         ),
         Locale::En => (
             "Drag into the list above to allow ",
@@ -275,7 +275,7 @@ mod tests {
             ),
             (
                 Locale::Ja,
-                "上のリストにドラッグして「画面収録とシステムオーディオ録音」を許可",
+                "Chro を上のリストにドラッグして「画面収録とシステムオーディオ録音」を許可してください",
                 "画面収録とシステムオーディオ録音",
             ),
         ] {

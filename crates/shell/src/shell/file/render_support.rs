@@ -53,14 +53,34 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         let Some(path) = self.local_file_resource_path(&resource, cx) else {
-            self.show_toast("The local file path is unavailable".into(), true, cx);
+            self.show_toast(
+                self.ui_label(
+                    "The local file path is unavailable",
+                    "ローカルファイルのパスを取得できません",
+                )
+                .into(),
+                true,
+                cx,
+            );
             return;
         };
         self.open_with_default_application(
             path.to_string_lossy().into_owned(),
             |shell, error, cx| {
                 shell.show_toast(
-                    format!("Could not open the file externally: {error}"),
+                    if shell.locale() == Locale::Ja {
+                        match error.strip_prefix("i/o error: ").unwrap_or(&error) {
+                            "The file path must be absolute." => {
+                                "ファイルのパスは絶対パスで指定してください。".into()
+                            }
+                            "The file is no longer available on disk." => {
+                                "ファイルが見つかりません。".into()
+                            }
+                            _ => format!("外部アプリでファイルを開けませんでした（{error}）"),
+                        }
+                    } else {
+                        format!("Could not open the file externally: {error}")
+                    },
                     true,
                     cx,
                 )

@@ -146,6 +146,13 @@ pub enum Purpose {
     },
 }
 
+fn capture_text(en: &'static str, ja: &'static str) -> &'static str {
+    match crate::native_menu::current_locale() {
+        ui_core::i18n::Locale::Ja => ja,
+        ui_core::i18n::Locale::En => en,
+    }
+}
+
 pub fn open(
     shell: gpui::WeakEntity<::shell::shell::ChroShell>,
     purpose: Purpose,
@@ -158,12 +165,19 @@ pub fn open(
         privacy_guide::dismiss(cx);
         anyhow::ensure!(
             ScreenCapture::supported(),
-            "Region capture requires macOS 14 or later."
+            "{}",
+            capture_text(
+                "Region capture requires macOS 14 or later.",
+                "範囲を指定して撮影するには macOS 14 以降が必要です。"
+            )
         );
         let edge_number = super::native::ns_window(edge_window)
             .map(|ns| ns.windowNumber() as u32)
             .unwrap_or(0);
-        let input = PromptInput::build(cx, "Ask about this region…");
+        let input = PromptInput::build(
+            cx,
+            capture_text("Ask about this region…", "選択した範囲について質問…"),
+        );
         let media = crate::host::DesktopServices::global(cx).media.clone();
         let handle = cx.open_window(
             WindowOptions {
@@ -302,7 +316,13 @@ pub fn open(
     #[cfg(not(target_os = "macos"))]
     {
         let _ = (shell, purpose, help, edge_window, cx);
-        anyhow::bail!("Region capture is available on macOS only.")
+        anyhow::bail!(
+            "{}",
+            capture_text(
+                "Region capture is available on macOS only.",
+                "範囲を指定した撮影は macOS でのみ利用できます。"
+            )
+        )
     }
 }
 
@@ -419,7 +439,7 @@ impl Capture {
                     ui_core::i18n::Locale::Ja
                 );
                 let message = match (guided, ja) {
-                    (true, true) => "システム設定で Chro を画面収録へドラッグしてください。",
+                    (true, true) => "システム設定の「画面収録」に Chro をドラッグしてください。",
                     (true, false) => "Drag Chro into Screen Recording in System Settings.",
                     (false, true) => {
                         "システム設定で画面収録を許可してから、もう一度お試しください。"
@@ -445,7 +465,13 @@ impl Capture {
             return;
         }
         let _ = self.shell.update(cx, |shell, cx| {
-            shell.edge_capture_failed(failure.reason().into(), cx);
+            use super::capture_life::Failure;
+            let message = match failure {
+                Failure::NotReady => "撮影画面を開けませんでした。もう一度お試しください。",
+                Failure::Lost => "撮影画面が閉じました。もう一度お試しください。",
+                Failure::Reloaded => "撮影画面を再読み込みしました。もう一度お試しください。",
+            };
+            shell.edge_capture_failed(capture_text(failure.reason(), message).into(), cx);
         });
         self.close(window, cx);
     }
@@ -603,12 +629,18 @@ impl Capture {
                 }
                 Event::Blocked => {
                     self.dictating = false;
-                    self.error = Some("Allow microphone access in System Settings.".into());
+                    self.error = Some(
+                        capture_text(
+                            "Allow microphone access in System Settings.",
+                            "システム設定でマイクの使用を許可してください。",
+                        )
+                        .into(),
+                    );
                 }
                 Event::ModelMissing => {
                     self.dictating = false;
                     self.error =
-                        Some("Download the voice model from the edge toolbar's Settings.".into());
+                        Some(capture_text("Download the voice model from the edge toolbar's Settings.","Edge のツールバーから「設定」を開き、音声モデルをダウンロードしてください。").into());
                 }
                 Event::Unavailable(error) | Event::Failed(error) => {
                     self.dictating = false;
@@ -640,7 +672,13 @@ impl Capture {
         #[cfg(target_os = "macos")]
         {
             if self.screen.is_none() {
-                self.error = Some("The capture screen is no longer available.".into());
+                self.error = Some(
+                    capture_text(
+                        "The capture screen is no longer available.",
+                        "撮影画面を利用できなくなりました。",
+                    )
+                    .into(),
+                );
                 cx.notify();
                 return;
             }
@@ -669,7 +707,13 @@ impl Capture {
                             capture.finish(super::capture_life::End::Sent, window, cx);
                         } else {
                             capture.sending = false;
-                            capture.error = Some("The toolbar is no longer available.".into());
+                            capture.error = Some(
+                                capture_text(
+                                    "The toolbar is no longer available.",
+                                    "ツールバーを利用できなくなりました。",
+                                )
+                                .into(),
+                            );
                             cx.notify();
                         }
                     }

@@ -121,8 +121,30 @@ pub(in crate::shell) fn is_pdf_path(path: &str) -> bool {
 }
 
 /// Shown wherever a save failed: the text only exists in this window.
-pub(in crate::shell) const SAVE_FAILURE_ADVICE: &str =
-    "Make a backup of the contents of this file now to avoid losing data.";
+pub(in crate::shell) const fn save_failure_advice(locale: ui_core::i18n::Locale) -> &'static str {
+    match locale {
+        ui_core::i18n::Locale::Ja => {
+            "内容が失われないよう、今すぐこのファイルをバックアップしてください。"
+        }
+        ui_core::i18n::Locale::En => {
+            "Make a backup of the contents of this file now to avoid losing data."
+        }
+    }
+}
+
+pub(in crate::shell) fn save_failure_message(locale: ui_core::i18n::Locale, error: &str) -> String {
+    let advice = save_failure_advice(locale);
+    match locale {
+        ui_core::i18n::Locale::Ja => format!(
+            "保存できませんでした（{error}）。{SAVE_FAILURE_ADVICE}",
+            SAVE_FAILURE_ADVICE = advice
+        ),
+        ui_core::i18n::Locale::En => format!(
+            "Save failed: {error}. {SAVE_FAILURE_ADVICE}",
+            SAVE_FAILURE_ADVICE = advice
+        ),
+    }
+}
 
 /// Whether an open document takes changes from disk in place.
 pub(in crate::shell) fn follows_disk(resource: &crate::files_state::FileResourceKey) -> bool {

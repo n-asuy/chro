@@ -27,6 +27,14 @@ pub(super) fn session_panel_height(window_height: f32) -> f32 {
     (window_height - 48.0).clamp(100.0, 640.0)
 }
 
+pub(super) fn session_panel_height_for(window_height: f32, expanded_for_approval: bool) -> f32 {
+    if expanded_for_approval {
+        (window_height - 48.0).clamp(100.0, 760.0)
+    } else {
+        session_panel_height(window_height)
+    }
+}
+
 impl ChroShell {
     pub(crate) fn edge_capture_help(&self) -> &'static str {
         self.text(T::EdgeCaptureHelp)
@@ -1742,7 +1750,20 @@ impl ChroShell {
                 .or(list_height)
                 .or(measured_height.filter(|_| !fixed_height))
                 .unwrap_or_else(|| {
-                    let height = session_panel_height(height);
+                    let expanded = matches!(
+                        panel,
+                        Panel::Session(_) | Panel::Unread | Panel::NewSession(_)
+                    ) && self
+                        .session_cards
+                        .active_card
+                        .and_then(|tab| self.active_approval_for_tab(tab, cx))
+                        .is_some_and(|prompt| {
+                            !self
+                                .session_ui
+                                .approval_collapsed
+                                .contains(prompt.approval_id())
+                        });
+                    let height = session_panel_height_for(height, expanded);
                     if matches!(panel, Panel::Peek(_)) {
                         height.min(460.0)
                     } else {
@@ -3636,6 +3657,14 @@ mod list_tests {
 
     use super::super::test_host::{open_edge_window, open_fixture_project, open_window};
     use super::*;
+
+    #[test]
+    fn pending_approval_expands_until_collapsed() {
+        assert_eq!(session_panel_height_for(900.0, true), 760.0);
+        assert_eq!(session_panel_height_for(900.0, false), 640.0);
+        assert_eq!(session_panel_height_for(720.0, true), 672.0);
+        assert_eq!(session_panel_height_for(120.0, true), 100.0);
+    }
 
     fn session(
         project: backend_protocol::ProjectId,

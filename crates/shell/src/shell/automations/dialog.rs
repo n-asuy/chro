@@ -191,7 +191,9 @@ impl DraftField {
             Self::Date => "YYYY-MM-DD",
             Self::Rrule => "FREQ=WEEKLY;BYDAY=MO,WE;BYHOUR=9;BYMINUTE=0",
             Self::SlackChannel => "#eng-requests",
-            Self::SlackMention => localized(locale, "空欄ですべての投稿", "Empty: all posts"),
+            Self::SlackMention => {
+                localized(locale, "空欄ならすべての投稿が対象", "Empty: all posts")
+            }
             Self::AllowedSenders => "U0123ABCD, U0456EFGH",
             Self::LinearTeam => "ENG",
             Self::LinearAssignee => localized(locale, "担当者の ID", "Assignee ID"),
@@ -204,7 +206,7 @@ impl DraftField {
                 "Paste the sender’s secret",
             ),
             Self::WebhookPointer => {
-                localized(locale, "空欄でペイロード全体", "Empty: whole payload")
+                localized(locale, "空欄ならペイロード全体", "Empty: whole payload")
             }
         }
     }
@@ -633,7 +635,7 @@ impl ChroShell {
         cx.write_to_clipboard(ClipboardItem::new_string(secret.to_owned()));
         let copied = localized(
             self.locale(),
-            "署名シークレットをコピーしました",
+            "署名用シークレットをコピーしました",
             "Copied the signing secret",
         );
         self.show_toast(copied.into(), false, cx);
@@ -1109,7 +1111,7 @@ impl ChroShell {
                 Some(if external {
                     localized(
                         self.locale(),
-                        "起票ごとに 1 つ作り、終わったら片付ける",
+                        "依頼ごとに worktree を 1 つ作成し、実行後に削除します",
                         "One per request, cleaned up afterwards",
                     )
                 } else {
@@ -1370,7 +1372,7 @@ impl ChroShell {
             DraftError::LimitInvalid => {
                 return localized(
                     locale,
-                    "1 回の実行上限は 1 以上の整数で入力してください。",
+                    "1 回あたりの実行上限には 1 以上の整数を入力してください。",
                     "Enter whole numbers of 1 or more for the limits per run.",
                 )
                 .to_owned()
@@ -1378,7 +1380,7 @@ impl ChroShell {
             DraftError::SecretInvalid => {
                 return localized(
                     locale,
-                    "署名シークレットは空白を含まない 8 文字以上で入力してください。",
+                    "署名用シークレットは 8 文字以上で入力してください。空白は使えません。",
                     "Enter a signing secret of 8 or more characters without spaces.",
                 )
                 .to_owned()
@@ -1598,7 +1600,7 @@ impl ChroShell {
         let line = dialog_line(
             t("ワークスペース", "Workspace"),
             Some(t(
-                "メンションを受け取る Slack ワークスペース",
+                "メンションを受け取る Slack のワークスペース",
                 "The Slack workspace that hears the mention",
             )),
         );
@@ -1628,7 +1630,7 @@ impl ChroShell {
                             line.child(outline_button(
                                 "automation-slack-connect",
                                 Some("plus"),
-                                t("Slack を接続…", "Connect Slack…"),
+                                t("Slack に接続…", "Connect Slack…"),
                                 None,
                                 cx.surface_listener(|shell, _event, window, cx| {
                                     shell.connect_slack_for_automation(window, cx)
@@ -1662,7 +1664,7 @@ impl ChroShell {
             .collect();
         options.push((
             t(
-                "+ 別のワークスペースを接続…",
+                "+ 別のワークスペースに接続…",
                 "+ Connect another workspace…",
             )
             .to_owned(),
@@ -1696,7 +1698,7 @@ impl ChroShell {
         let locale = self.locale();
         let t = |ja: &'static str, en: &'static str| localized(locale, ja, en);
         let trigger = &dialog.draft.trigger;
-        let label = t("署名シークレット", "Signing secret");
+        let label = t("署名用シークレット", "Signing secret");
         let change = |cx: &mut Context<Self>| {
             outline_button(
                 "automation-webhook-secret-change",
@@ -1779,7 +1781,7 @@ impl ChroShell {
                             .text_size(px(11.5))
                             .text_color(p::muted())
                             .child(t(
-                                "送信元（GitHub・Sentry など）の Webhook 設定に貼り付けます。送信元が発行したシークレットを貼り付けても構いません。",
+                                "このシークレットを送信元（GitHub や Sentry など）の Webhook 設定に貼り付けてください。送信元が発行したシークレットをここに貼り付けても構いません。",
                                 "Paste it into the sender’s webhook settings (GitHub, Sentry, …), or paste the secret the sender issued here.",
                             )),
                     ),
@@ -1839,7 +1841,7 @@ impl ChroShell {
             return vec![dialog_line(
                 t("コネクタ", "Connector"),
                 Some(t(
-                    "利用できません。プラグイン設定を確認してください",
+                    "利用できません。プラグインの設定を確認してください",
                     "Unavailable. Check plugin settings.",
                 )),
             )
@@ -1882,7 +1884,7 @@ impl ChroShell {
             dialog_line(
                 t("受信 URL", "Endpoint"),
                 id.is_none()
-                    .then(|| t("作成時に ID が確定します", "ID assigned on create")),
+                    .then(|| t("作成時に ID が割り当てられます", "ID assigned on create")),
             )
             .child(
                 div()
@@ -1914,7 +1916,7 @@ impl ChroShell {
             dialog_line(
                 t("署名の検証", "Signature"),
                 Some(t(
-                    "鍵は 設定 › プラグイン で管理",
+                    "鍵は「設定」の「プラグイン」で管理します",
                     "Keys live in Settings › Plugins",
                 )),
             )
@@ -1989,7 +1991,7 @@ impl ChroShell {
                 field(
                     t("許可する送信者", "Allowed senders"),
                     Some(t(
-                        "未登録の送信者からの実行は承認待ちになります",
+                        "未登録の送信者から依頼が届くと、承認待ちになります",
                         "Runs from other senders require approval",
                     )),
                     DraftField::AllowedSenders,
@@ -2012,7 +2014,7 @@ impl ChroShell {
                 field(
                     t("ラベル", "Label"),
                     Some(t(
-                        "任意（指定したラベルの課題のみ対象）",
+                        "任意。指定すると、そのラベルの付いた課題だけが対象になります",
                         "Optional: only issues with this label",
                     )),
                     DraftField::LinearLabel,
@@ -2085,8 +2087,12 @@ impl ChroShell {
                 vec![
                     dialog_line(
                         t("Webhook パス", "Webhook path"),
-                        id.is_none()
-                            .then(|| t("作成時に ID が確定します", "The ID is assigned on create")),
+                        id.is_none().then(|| {
+                            t(
+                                "作成時に ID が割り当てられます",
+                                "The ID is assigned on create",
+                            )
+                        }),
                     )
                     // The path takes only the room the label leaves, and
                     // shortens rather than wrapping the label.
@@ -2135,7 +2141,7 @@ impl ChroShell {
                     field(
                         t("JSON ポインタ", "JSON pointer"),
                         Some(t(
-                            "抽出対象パス（空欄でペイロード全体）",
+                            "抽出するデータのパス（空欄ならペイロード全体）",
                             "Path to extract (empty for the whole payload)",
                         )),
                         DraftField::WebhookPointer,
@@ -2157,9 +2163,9 @@ impl ChroShell {
         let t = |ja: &'static str, en: &'static str| localized(locale, ja, en);
         dialog_group(vec![
             dialog_line(
-                t("1 回の実行上限", "Limit per run"),
+                t("1 回あたりの実行上限", "Limit per run"),
                 Some(t(
-                    "上限に達すると停止して受信箱に通知します",
+                    "上限に達すると実行を停止し、受信箱に通知します",
                     "Stops and notifies the inbox when reached",
                 )),
             )
@@ -2184,7 +2190,7 @@ impl ChroShell {
             .into_any_element(),
             dialog_line(
                 t(
-                    "外部への書き込み時に承認を必須にする",
+                    "外部への書き込みには毎回承認を求める",
                     "Require approval for external writes",
                 ),
                 Some(if dialog.draft.trigger.kind == Some(TriggerKind::Plugin) {
@@ -2194,7 +2200,7 @@ impl ChroShell {
                     )
                 } else {
                     t(
-                        "push・PR 作成・Slack 返信",
+                        "push・PR 作成・Slack への返信",
                         "push, opening PRs, Slack replies",
                     )
                 }),
@@ -2632,7 +2638,7 @@ mod tests {
             "automation-choice-SlackWorkspace",
             "automation-choice-SlackWorkspace-0",
             "automation-choice-SlackWorkspace-1",
-            // + 別のワークスペースを接続…
+            // + 別のワークスペースに接続…
             "automation-choice-SlackWorkspace-2",
         ] {
             assert!(cx.debug_bounds(selector).is_some(), "{selector} is drawn");

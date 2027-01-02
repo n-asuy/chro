@@ -176,13 +176,16 @@ impl Locations {
     }
 
     fn from_env() -> Result<Self, ErrorBody> {
-        let home = dirs::home_dir()
-            .ok_or_else(|| ErrorBody::new(ErrorCode::Internal, "no home directory"))?;
         let env_dir = |key: &str| {
             std::env::var_os(key)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
         };
+        // Windows profile lookup ignores environment overrides. Match SkillRegistry.
+        let home = env_dir("HOME")
+            .or_else(|| env_dir("USERPROFILE"))
+            .or_else(dirs::home_dir)
+            .ok_or_else(|| ErrorBody::new(ErrorCode::Internal, "no home directory"))?;
         Ok(Self::for_home(
             &home,
             env_dir("CLAUDE_CONFIG_DIR"),
@@ -336,9 +339,11 @@ fn make_link(target: &Path, link: &Path) -> Result<(), ErrorBody> {
     // Directory symlinks need a privilege most Windows users lack; a junction
     // does not and behaves the same for readers.
     process::std_command("cmd")
-        .args(["/C", "mklink", "/J"])
+        .args(["/D", "/C", "mklink", "/J"])
         .arg(link)
         .arg(target)
+        // Keep mklink's success message out of the CLI's JSON response.
+        .stdout(std::process::Stdio::null())
         .status()
         .map_err(|err| io_error(link, err))
         .and_then(|status| {

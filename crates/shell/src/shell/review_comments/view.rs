@@ -580,7 +580,7 @@ impl ChroShell {
         if !sent {
             self.show_toast(
                 if ja {
-                    "レビューを送れませんでした。下書きは残っています".into()
+                    "レビューを送信できませんでした。下書きは残っています。".into()
                 } else {
                     "The review was not sent. Your drafts are kept".into()
                 },
@@ -1055,7 +1055,7 @@ impl ChroShell {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p::text())
                             .child(if ja {
-                                "レビュー下書き"
+                                "レビューの下書き"
                             } else {
                                 "Review drafts"
                             }),
@@ -1116,7 +1116,7 @@ impl ChroShell {
                             .tooltip_text(
                                 cx,
                                 if ja {
-                                    "セッションの差分から送り返せます"
+                                    "送信するには、セッションから差分を開いてください"
                                 } else {
                                     "Open the diff from a session to send it back"
                                 },
@@ -1133,7 +1133,7 @@ impl ChroShell {
                         },
                     ))
                     .child(if ja {
-                        "エージェントへ送り返す"
+                        "エージェントに送信"
                     } else {
                         "Send to agent"
                     })

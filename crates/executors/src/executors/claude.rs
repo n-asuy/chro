@@ -103,7 +103,6 @@ pub(crate) const RESERVED_LAUNCH_FLAGS: &[&str] = &[
     "--permission-prompt-tool",
     "--verbose",
     "--dangerously-skip-permissions",
-    "--chrome",
     "--model",
     "--effort",
     "--settings",
@@ -137,11 +136,6 @@ impl ClaudeCode {
             "--permission-prompt-tool",
             "stdio",
             "--verbose",
-            // Attaches the browser extension bridge, which the CLI exposes as
-            // an MCP server of page-control tools. It is compatible with
-            // `--print`: when the extension is absent the server simply fails
-            // to connect and the run proceeds without those tools.
-            "--chrome",
         ]);
 
         if guarded {
@@ -448,7 +442,7 @@ fn claude_policy(policy: EnvPolicy) -> EnvPolicy {
 /// spawn after the inherited environment and before profile overrides.
 ///
 /// - `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS`: under `--print` there is no
-///   "re-invoke the agent when a background task finishes" — the process ends
+///   "re-invoke the agent when a background task finishes". The process ends
 ///   with the turn, and the CLI kills its background tasks on exit. An agent
 ///   that backgrounds a long job and yields to await it therefore ends the run
 ///   as a success mid-work, with the awaited job dead. Disabling the
@@ -471,7 +465,7 @@ fn headless_harness_env() -> &'static [(&'static str, &'static str)] {
 /// Resolves the binary through the shared layered resolver (the same path the
 /// CLI-status pulldown and execution use) and normalizes it for the host, so a
 /// Windows `.cmd` shim is invoked via the command interpreter instead of the
-/// bare `claude` name — which `CreateProcessW` cannot launch and which bypasses
+/// bare `claude` name, which `CreateProcessW` cannot launch and which bypasses
 /// the resolver's PATH discovery.
 async fn check_claude_auth_status() -> Option<bool> {
     let mut policy = EnvPolicy::helper();
@@ -670,16 +664,22 @@ mod tests {
     }
 
     #[test]
-    fn command_builder_enables_browser_extension_bridge() {
-        let params = ClaudeCode::default()
-            .build_command_builder()
-            .unwrap()
-            .params
-            .unwrap_or_default();
-        assert!(
-            params.contains(&"--chrome".to_string()),
-            "browser extension bridge must be enabled: {params:?}"
-        );
+    fn command_builder_makes_browser_extension_bridge_opt_in() {
+        let mut claude = ClaudeCode::default();
+        for enabled in [false, true] {
+            claude.cmd.additional_params = enabled.then(|| vec!["--chrome".to_owned()]);
+            for guarded in [false, true] {
+                let params = claude
+                    .turn_builder(guarded)
+                    .unwrap()
+                    .params
+                    .unwrap_or_default();
+                assert_eq!(
+                    params.iter().filter(|arg| *arg == "--chrome").count(),
+                    usize::from(enabled)
+                );
+            }
+        }
     }
 
     #[test]

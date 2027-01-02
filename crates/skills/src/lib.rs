@@ -103,7 +103,13 @@ pub struct SkillRegistry {
 
 impl SkillRegistry {
     pub fn new() -> Self {
-        let home_dir = dirs::home_dir();
+        // Resolve the same user skill directory as `chro skill install`.
+        let home_dir = ["HOME", "USERPROFILE"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find(|path| !path.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir);
         let codex_home = resolve_codex_home(
             home_dir.as_deref(),
             std::env::var("CODEX_HOME").ok().as_deref(),
@@ -907,7 +913,7 @@ mod tests {
 
         let release = skills.iter().find(|skill| skill.name == "release").unwrap();
         let expected = workspace.path().join(".claude/skills/release");
-        assert_eq!(release.abs_dir, expected.to_string_lossy());
+        assert_eq!(Path::new(&release.abs_dir), expected);
         // Display path stays relative for readability.
         assert_eq!(release.base_dir, ".claude/skills/release");
     }

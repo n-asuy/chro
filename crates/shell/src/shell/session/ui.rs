@@ -18,6 +18,7 @@ pub(in crate::shell) struct SessionUi {
     pub(in crate::shell) approval_flows: HashMap<String, QuestionFlow>,
     pub(in crate::shell) approval_other_inputs: HashMap<String, Entity<PromptInput>>,
     pub(in crate::shell) approval_submitting: HashSet<String>,
+    pub(in crate::shell) approval_collapsed: HashSet<String>,
     pub(in crate::shell) approval_completed: HashSet<String>,
     pub(in crate::shell) approval_errors: HashMap<String, String>,
     pub(in crate::shell) approval_question_heights: HashMap<(String, usize), f32>,

@@ -740,7 +740,7 @@ impl FormError {
             Self::SshAddressInvalid => {
                 return localized(
                     locale,
-                    "接続先は SSH のエイリアスか user@host[:port] の形で入力してください。",
+                    "接続先には SSH のエイリアスまたは user@host[:port] を入力してください。",
                     "Enter an SSH alias or user@host[:port] as the destination.",
                 )
                 .into()
@@ -748,7 +748,7 @@ impl FormError {
             Self::PathInvalid => {
                 return localized(
                     locale,
-                    "作業ディレクトリと鍵ファイルは 1 行のパスで入力してください。",
+                    "作業ディレクトリと鍵ファイルのパスは、それぞれ 1 行で入力してください。",
                     "Enter the working directory and key file as one-line paths.",
                 )
                 .into()
@@ -1402,7 +1402,7 @@ mod tests {
         );
         assert_eq!(
             reconnect_failure_text(Locale::Ja, &failure),
-            "build-01 に再接続できません。3 時間応答がないため、この実行は失敗になりました。"
+            "build-01 に再接続できません。3 時間応答がなかったため、実行に失敗しました。"
         );
         assert_eq!(
             reconnect_failure_text(Locale::En, &failure),

@@ -463,40 +463,40 @@ const fn japanese(key: MessageKey) -> &'static str {
         MessageKey::SettingsEditor => "エディタ",
         MessageKey::SettingsNotifications => "通知",
         MessageKey::SettingsMcp => "MCP",
-        MessageKey::SettingsAgents => "Agents",
+        MessageKey::SettingsAgents => "エージェント",
         MessageKey::SettingsDeveloper => "開発用",
         MessageKey::LanguageTitle => "表示言語",
-        MessageKey::LanguageDescription => "アプリケーションの表示言語を切り替えます。",
-        MessageKey::HiddenFilesTitle => "隠しディレクトリ",
-        MessageKey::HiddenFilesDescription => "ファイルツリーで .から始まるフォルダを表示します。",
+        MessageKey::LanguageDescription => "アプリの表示言語を切り替えます。",
+        MessageKey::HiddenFilesTitle => "隠しフォルダ",
+        MessageKey::HiddenFilesDescription => "ファイルツリーに、名前がピリオド（.）で始まるフォルダを表示します。",
         MessageKey::AnalyticsTitle => "利用状況の分析",
         MessageKey::AnalyticsDescription => {
-            "Chroの改善のために匿名の利用データを送信します。個人的なコンテンツは収集されません。"
+            "Chro の改善に役立てるため、利用状況を匿名で送信します。個人のコンテンツは収集しません。"
         }
-        MessageKey::AppVersion => "アプリバージョン",
-        MessageKey::NotificationsDescription => "バックグラウンドの動作に対するデスクトップ通知。",
-        MessageKey::NotificationsEnabledTitle => "通知を有効化",
+        MessageKey::AppVersion => "アプリのバージョン",
+        MessageKey::NotificationsDescription => "バックグラウンドでの作業状況をデスクトップに通知します。",
+        MessageKey::NotificationsEnabledTitle => "通知を有効にする",
         MessageKey::NotificationsEnabledDescription => {
-            "chro がデスクトップ通知を表示することを許可します。"
+            "Chro のデスクトップ通知を許可します。"
         }
         MessageKey::NotificationsTaskCompleteTitle => "エージェントのタスク完了",
         MessageKey::NotificationsTaskCompleteDescription => {
-            "アプリがバックグラウンドのときにエージェントが完了したら通知します。"
+            "Chro がバックグラウンドにあるとき、エージェントがタスクを終えると通知します。"
         }
-        MessageKey::NotificationsInputNeededTitle => "エージェントの回答待ち",
+        MessageKey::NotificationsInputNeededTitle => "エージェントからの質問",
         MessageKey::NotificationsInputNeededDescription => {
-            "アプリがバックグラウンドのときにエージェントが質問で回答を待ち始めたら通知します。"
+            "Chro がバックグラウンドにあるとき、エージェントが回答を求めて質問すると通知します。"
         }
         MessageKey::AppearanceSystem => "システム",
         MessageKey::AppearanceLight => "ライト",
         MessageKey::AppearanceDark => "ダーク",
         MessageKey::AppearanceThemeDescription => {
-            "アプリ全体のカラーテーマ。「システム」はOSの設定に追従します。"
+            "アプリ全体の配色を選びます。「システム」を選ぶと OS の設定に合わせて切り替わります。"
         }
         MessageKey::EditorFontSize => "フォントサイズ",
-        MessageKey::EditorFontSizeDescription => "エディタのフォントサイズ（ピクセル）。",
+        MessageKey::EditorFontSizeDescription => "エディタの文字サイズをピクセル単位で指定します。",
         MessageKey::EditorLineHeight => "行の高さ",
-        MessageKey::EditorLineHeightDescription => "エディタの行の高さ（倍率）。",
+        MessageKey::EditorLineHeightDescription => "エディタの行の高さを倍率で指定します。",
         MessageKey::SavePreferencesError => "設定を保存できませんでした: {error}",
         MessageKey::SaveNotificationsError => "通知設定を保存できませんでした: {error}",
         MessageKey::SaveEditorError => "エディタ設定を保存できませんでした: {error}",
@@ -505,47 +505,47 @@ const fn japanese(key: MessageKey) -> &'static str {
         MessageKey::FileTreeRename => "名前を変更",
         MessageKey::SourceControlUpToDate => "{baseRef} と同期済み",
         MessageKey::FileTreeCrossRootMove => {
-            "ファイルの移動とインポートは、プロジェクトの主フォルダー内で行ってください。"
+            "ファイルの移動やインポートは、プロジェクトのメインフォルダ内で行ってください。"
         }
         MessageKey::OnboardingAgentTitle => "コーディングエージェントを選択",
         MessageKey::OnboardingAgentSubtitle => {
-            "このPCにあるCLIエージェントを検出します。既定のエージェントを選んでください。未導入のものは後から追加でき、いつでも切り替えられます。"
+            "この端末で検出した CLI エージェントから、既定のエージェントを選んでください。後から別のエージェントをインストールして、いつでも切り替えられます。"
         }
-        MessageKey::OnboardingCapabilitiesTitle => "エージェントの準備",
+        MessageKey::OnboardingCapabilitiesTitle => "エージェントの設定",
         MessageKey::OnboardingCapabilitiesSubtitle => {
-            "エージェント同士がChroを通じて作業を引き継げるように、また自分のターミナルからChroを操作できるように、準備する項目を選びます。"
+            "Chro を通じてエージェント同士で作業を引き継ぐ機能や、ターミナルから Chro を操作する機能を選んでください。"
         }
-        MessageKey::OnboardingSkillTitle => "エージェントにchroの使い方を教える",
+        MessageKey::OnboardingSkillTitle => "エージェントに Chro の使い方を教える",
         MessageKey::OnboardingSkillDescription => {
-            "Claude CodeとCodexに短いスキルを追加します。別のセッションに作業を任せる、完了を待つ、承認に答えるべき場面と、`chro skill show` でコマンドを読み込むことを伝えます。Chro外のエージェントからも見えます。"
+            "Claude Code と Codex に短いスキルを追加します。内容は、別のセッションに作業を任せる場面、完了を待つ場面、承認依頼に答える場面と、chro skill show でコマンドを読み込む手順です。Chro の外で動くエージェントも参照できます。"
         }
-        MessageKey::OnboardingCommandTitle => "ターミナルからchroを使う",
+        MessageKey::OnboardingCommandTitle => "ターミナルで chro コマンドを使う",
         MessageKey::OnboardingCommandDescription => {
-            "シェルに `chro` コマンドを登録します。このアプリへのリンクなので、アプリと一緒に更新されます。Chroが起動するエージェントは最初から使えます。"
+            "シェルに chro コマンドを登録します。アプリへのリンクなので、更新はアプリと同時です。Chro から起動したエージェントは登録前でもこのコマンドを使えます。"
         }
         MessageKey::OnboardingCapabilitiesHint => {
-            "続けるとオンにした項目だけを準備します。どちらも後からタイトルバーのエージェント状況で変更できます。"
+            "続けると、オンにした項目だけを設定します。どちらも後からタイトルバーの「エージェントの状態」で変更できます。"
         }
-        MessageKey::OnboardingSetUpAndContinue => "準備して続ける",
-        MessageKey::OnboardingThemeTitle => "使いやすい外観に",
+        MessageKey::OnboardingSetUpAndContinue => "設定して続ける",
+        MessageKey::OnboardingThemeTitle => "外観を選ぶ",
         MessageKey::OnboardingThemeSubtitle => {
-            "長時間使う画面の外観を選びます。変更はすぐにプレビューされます。"
+            "見やすいテーマを選んでください。変更はすぐにプレビューに反映されます。"
         }
         MessageKey::OnboardingWorkspaceTitle => "最初のプロジェクトを開く",
         MessageKey::OnboardingWorkspaceSubtitle => {
-            "ローカルのリポジトリを選んでください。エージェントはそこで作業します。"
+            "エージェントが作業するローカルリポジトリを選んでください。"
         }
-        MessageKey::OnboardingWelcomeTitle => "Chroへようこそ",
+        MessageKey::OnboardingWelcomeTitle => "Chro へようこそ",
         MessageKey::OnboardingWelcomeDescription => {
-            "コーディングエージェントをチームメイトのように使えます。タスクを割り当て、分離されたworktreeでの作業を見守り、差分を確認します。設定は{count}ステップです。"
+            "コーディングエージェントにタスクを任せ、専用の Worktree で作業の進み具合や差分を確認できます。初期設定は{count}ステップです。"
         }
         MessageKey::OnboardingGetStarted => "はじめる",
-        MessageKey::OnboardingAlreadyConfigured => "以前に設定したことがあります →",
+        MessageKey::OnboardingAlreadyConfigured => "設定済みの方はこちら →",
         MessageKey::OnboardingClose => "セットアップを閉じる",
         MessageKey::OnboardingToolsSection => "ツール",
         MessageKey::OnboardingAgentSection => "エージェント",
         MessageKey::OnboardingInstallHelp => {
-            "未導入の場合は各エージェントのインストールガイドに従い、完了後に戻ってください。Chroが自動検出します。初回はエージェントのCLIでサインインします。"
+            "各エージェントのガイドに従ってインストールし、この画面に戻ってください。Chro が自動で検出します。初めてエージェントの CLI を起動するときにサインインしてください。"
         }
         MessageKey::OnboardingRetry => "再試行",
         MessageKey::OnboardingVersionControl => "バージョン管理システム",
@@ -556,21 +556,21 @@ const fn japanese(key: MessageKey) -> &'static str {
         MessageKey::OnboardingOpeningProject => "プロジェクトを開いています…",
         MessageKey::OnboardingOpenFolder => "フォルダを開く",
         MessageKey::OnboardingOpenFolderDescription => {
-            "このPC上の既存フォルダを選択します。gitリポジトリは自動検出されます"
+            "この端末にあるフォルダを選んでください。Git リポジトリは自動で検出されます。"
         }
         MessageKey::OnboardingWorktreeHint => {
-            "Chroはタスクごとに分離したworktreeを作るため、メインブランチには影響しません。"
+            "Chro はタスクごとに専用の Worktree を作成するため、メインブランチには影響しません。"
         }
         MessageKey::OnboardingBack => "戻る",
         MessageKey::OnboardingSkip => "スキップ",
         MessageKey::OnboardingSaving => "保存中…",
         MessageKey::OnboardingContinue => "続ける",
         MessageKey::OnboardingFinishHint => "プロジェクトを開くと完了します",
-        MessageKey::OnboardingDeveloperTitle => "オンボーディング",
+        MessageKey::OnboardingDeveloperTitle => "初期設定",
         MessageKey::OnboardingDeveloperCompleted => {
-            "完了済みです。保存した選択を変えずにもう一度開けます。"
+            "初期設定は完了しています。保存した設定を変えずにもう一度開けます。"
         }
-        MessageKey::OnboardingDeveloperIncomplete => "未完了です。UI状態の読み込み後に開きます。",
+        MessageKey::OnboardingDeveloperIncomplete => "初期設定は未完了です。画面の状態を読み込んでから初期設定を開きます。",
         MessageKey::OnboardingRunAgain => "もう一度実行",
         MessageKey::OnboardingResetAndRun => "リセットして実行",
         MessageKey::MediaViewerReset => "リセット",
@@ -596,7 +596,7 @@ const fn japanese(key: MessageKey) -> &'static str {
         MessageKey::ConversationSelectAll => "すべて選択",
         MessageKey::WorktreeFilterAllProjects => "すべてのプロジェクト",
         MessageKey::WorktreeFilterFinishedOnly => "完了済みのみ",
-        MessageKey::WorktreeFilterEmpty => "条件に一致するワークツリーはありません。",
+        MessageKey::WorktreeFilterEmpty => "条件に一致する Worktree はありません。",
         MessageKey::WorktreeActivityFinished => "完了済み",
         MessageKey::WorktreeActivityActive => "作業中",
         MessageKey::WorktreeActivityUnknown => "タスクなし",
@@ -625,27 +625,27 @@ pub fn format_relative_time(
 ) -> String {
     let minutes = now_millis.saturating_sub(timestamp_millis).max(0) / 60_000;
     if style == RelativeTimeStyle::Compact {
-        if minutes < 1 {
-            return "now".into();
-        }
-        if minutes < 60 {
-            return format!("{minutes}m");
-        }
-        let hours = minutes / 60;
-        if hours < 24 {
-            return format!("{hours}h");
-        }
-        let days = hours / 24;
-        if days < 7 {
-            return format!("{days}d");
-        }
-        if days < 30 {
-            return format!("{}w", days / 7);
-        }
-        if days < 365 {
-            return format!("{}mo", days / 30);
-        }
-        return format!("{}y", days / 365);
+        let (value, en, ja) = match minutes {
+            0 => {
+                return match locale {
+                    Locale::En => "now".into(),
+                    Locale::Ja => "今".into(),
+                };
+            }
+            1..60 => (minutes, "m", "分前"),
+            60..1440 => (minutes / 60, "h", "時間前"),
+            _ => match minutes / 1440 {
+                days @ 1..7 => (days, "d", "日前"),
+                days @ 7..30 => (days / 7, "w", "週間前"),
+                days @ 30..365 => (days / 30, "mo", "か月前"),
+                days => (days / 365, "y", "年前"),
+            },
+        };
+        let unit = match locale {
+            Locale::En => en,
+            Locale::Ja => ja,
+        };
+        return format!("{value}{unit}");
     }
 
     if minutes < 1 {
@@ -836,15 +836,20 @@ mod tests {
     #[test]
     fn relative_time_preserves_original_compact_thresholds() {
         let minute = 60_000;
-        assert_eq!(
-            format_relative_time(
-                Locale::Ja,
-                10 * minute,
-                10 * minute,
-                RelativeTimeStyle::Compact
-            ),
-            "now"
-        );
+        for (minutes, en, ja) in [
+            (0, "now", "今"),
+            (1, "1m", "1分前"),
+            (60, "1h", "1時間前"),
+            (1440, "1d", "1日前"),
+            (7 * 1440, "1w", "1週間前"),
+            (30 * 1440, "1mo", "1か月前"),
+            (365 * 1440, "1y", "1年前"),
+        ] {
+            let now = minutes * minute;
+            let style = RelativeTimeStyle::Compact;
+            assert_eq!(format_relative_time(Locale::En, now, 0, style), en);
+            assert_eq!(format_relative_time(Locale::Ja, now, 0, style), ja);
+        }
         assert_eq!(
             format_relative_time(
                 Locale::En,

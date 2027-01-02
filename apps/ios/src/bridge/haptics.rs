@@ -2,10 +2,10 @@
 #[cfg(target_os = "ios")]
 use objc2_ui_kit::{UIImpactFeedbackStyle as Style, UINotificationFeedbackType as Notice};
 
-#[cfg(all(test, not(target_os = "ios")))]
+#[cfg(test)]
 thread_local! { static COUNTS: std::cell::Cell<[usize;6]> = const {std::cell::Cell::new([0;6])}; }
 
-#[cfg(all(test, not(target_os = "ios")))]
+#[cfg(test)]
 pub(crate) fn take_counts() -> [usize; 6] {
     COUNTS.replace([0; 6])
 }
@@ -17,7 +17,7 @@ macro_rules! feedback {
             if let Some($mtm) = objc2::MainThreadMarker::new() {
                 $body;
             }
-            #[cfg(all(test, not(target_os = "ios")))]
+            #[cfg(test)]
             COUNTS.with(|counts| {
                 let mut current = counts.get();
                 current[$index] += 1;
@@ -57,7 +57,7 @@ feedback!(
     objc2_ui_kit::UINotificationFeedbackGenerator::new(m).notificationOccurred(Notice::Warning)
 );
 
-#[cfg(all(test, not(target_os = "ios")))]
+#[cfg(test)]
 #[test]
 fn records_each_feedback_kind() {
     COUNTS.set([0; 6]);

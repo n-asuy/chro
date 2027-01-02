@@ -100,12 +100,30 @@ impl ChroShell {
             locale,
         };
         let content = match prompt {
-            ApprovalPrompt::Questions { questions, .. } => {
+            ApprovalPrompt::Questions { questions, .. } => 'question: {
                 let flow = self.session_ui.approval_flows.get(&approval_id)?;
                 let index = flow.index.min(questions.len().saturating_sub(1));
                 let question = questions.get(index)?;
-                let answer = flow.answers.get(&index).cloned().unwrap_or_default();
                 let action = flow.action(questions.len());
+                let header = self.question_header(
+                    &approval_id,
+                    question,
+                    time_left,
+                    index,
+                    questions.len(),
+                    action,
+                    submitting,
+                    cx,
+                );
+                let card = div()
+                    .w_full()
+                    .min_w_0()
+                    .debug_selector(|| "approval-question-card".into())
+                    .child(header);
+                if self.session_ui.approval_collapsed.contains(&approval_id) {
+                    break 'question card.into_any_element();
+                }
+                let answer = flow.answers.get(&index).cloned().unwrap_or_default();
                 let hovering_non_selected = flow.active_row.is_some_and(|row| {
                     if let Some(option) = question.options.get(row) {
                         !answer.selected.contains(&option.label)
@@ -576,16 +594,6 @@ impl ChroShell {
                         .child(question_content)
                         .into_any_element(),
                 };
-                let header = self.question_header(
-                    &approval_id,
-                    question,
-                    time_left,
-                    index,
-                    questions.len(),
-                    action,
-                    submitting,
-                    cx,
-                );
                 let body = if edge_card {
                     div()
                         .w_full()
@@ -612,14 +620,7 @@ impl ChroShell {
                         .child(question_region)
                         .into_any_element()
                 };
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .debug_selector(|| "approval-question-card".into())
-                    .child(header)
-                    .child(body)
-                    .child(footer)
-                    .into_any_element()
+                card.child(body).child(footer).into_any_element()
             }
             prompt => self.decision_card(&prompt, time_left, submitting, cx)?,
         };
@@ -1075,6 +1076,7 @@ impl ChroShell {
     ) -> AnyElement {
         let locale = self.locale();
         let shell = cx.weak_entity();
+        let collapsed = self.session_ui.approval_collapsed.contains(approval_id);
         let mut arrow =
             |control: &'static str, glyph: &'static str, enabled: bool, tooltip: &'static str| {
                 let shell = shell.clone();
@@ -1084,10 +1086,12 @@ impl ChroShell {
                     .id(SharedString::from(format!(
                         "approval-{control}-{approval_id}"
                     )))
+                    .debug_selector(move || format!("approval-question-{control}"))
                     .track_focus(&self.header_focus_handle(key.clone(), cx))
                     .relative()
                     .child(self.approval_control_measurement(key, cx))
                     .focus_visible(|style| p::focus_ring_style(style).bg(p::hover()))
+                    .flex_none()
                     .size(px(22.0))
                     .flex()
                     .items_center()
@@ -1099,7 +1103,9 @@ impl ChroShell {
                             .cursor_pointer()
                             .hover(|style| style.bg(p::hover()))
                             .on_click(move |_event, _window, cx| {
+                                cx.stop_propagation();
                                 let _ = shell.update(cx, |shell, cx| match control {
+                                    "collapse" => shell.toggle_question(&id, cx),
                                     "back" => shell.back_question_approval(&id, cx),
                                     _ => shell.run_question_action(&id, cx),
                                 });
@@ -1113,7 +1119,9 @@ impl ChroShell {
         } else {
             CardText::SingleChoice
         };
+        let id = approval_id.to_owned();
         div()
+            .id(SharedString::from(format!("approval-header-{approval_id}")))
             .flex()
             .items_center()
             .gap(px(8.0))
@@ -1124,7 +1132,15 @@ impl ChroShell {
             .pb(px(2.0))
             .text_size(px(12.5))
             .text_color(p::muted())
-            .when(!question.header.trim().is_empty(), |row| {
+            .when(collapsed, |row| {
+                row.h(px(40.0)).py(px(0.0)).when(!submitting, |row| {
+                    let shell = shell.clone();
+                    row.cursor_pointer().on_click(move |_, _, cx| {
+                        let _ = shell.update(cx, |shell, cx| shell.toggle_question(&id, cx));
+                    })
+                })
+            })
+            .when(!collapsed && !question.header.trim().is_empty(), |row| {
                 row.child(
                     div()
                         .min_w_0()
@@ -1138,9 +1154,16 @@ impl ChroShell {
                 outline_badge(choice.text(locale))
                     .debug_selector(|| "approval-choice-badge".into()),
             )
-            .child(div().flex_1())
+            .child(div().flex_1().min_w_0().when(collapsed, |text| {
+                text.truncate()
+                    .text_color(p::text())
+                    .child(question.question.clone())
+            }))
             .child(time_left)
-            .when(count > 1, |row| {
+            .when(count > 1 && collapsed, |row| {
+                row.child(div().flex_none().child(format!("{} / {count}", index + 1)))
+            })
+            .when(count > 1 && !collapsed, |row| {
                 row.child(
                     div()
                         .flex()
@@ -1161,6 +1184,21 @@ impl ChroShell {
                         )),
                 )
             })
+            .child(arrow(
+                "collapse",
+                if collapsed {
+                    "chevron-up"
+                } else {
+                    "chevron-down"
+                },
+                !submitting,
+                if collapsed {
+                    CardText::ExpandQuestion
+                } else {
+                    CardText::Collapse
+                }
+                .text(locale),
+            ))
             .into_any_element()
     }
 
@@ -2320,7 +2358,10 @@ impl RenderOnce for EdgeQuestionBody {
             .use_keyed_state(self.id.clone(), cx, |_, _| ScrollHandle::new())
             .read(cx)
             .clone();
-        let height = super::super::edge::session_panel_height(window.viewport_size().height.into());
+        let height = super::super::edge::session_panel_height_for(
+            window.viewport_size().height.into(),
+            true,
+        );
         edge_question_viewport(self.id, self.content, height, scroll)
     }
 }
@@ -2331,9 +2372,11 @@ fn edge_question_viewport(
     panel_height: f32,
     scroll: ScrollHandle,
 ) -> impl IntoElement {
-    // Reserve the session title/status, composer insets, question header
-    // and action row. Leave some transcript visible on a full-height card.
-    let max_height = (panel_height - 200.0).clamp(40.0, 340.0);
+    // Reserve about 220 px for card controls and 200 px for the transcript.
+    // On short screens keep the options scrollable below the header.
+    let max_height = (panel_height - 420.0)
+        .clamp(120.0, 216.0)
+        .min((panel_height - 80.0).max(40.0));
     div()
         .relative()
         .w_full()
@@ -2389,7 +2432,13 @@ mod edge_question_tests {
     fn edge_question_scrolls_from_first_line_to_last_option(cx: &mut gpui::TestAppContext) {
         let clock = Rc::new(crate::shell::host::ManualClock::new());
         let _edge = crate::shell::test_host::open_edge_window(clock, cx);
-        for (panel_height, expected_height) in [(640.0, 340.0), (420.0, 220.0)] {
+        for (panel_height, expected_height) in [
+            (760.0, 216.0),
+            (640.0, 216.0),
+            (600.0, 180.0),
+            (420.0, 120.0),
+            (100.0, 40.0),
+        ] {
             let scroll = ScrollHandle::new();
             let window = cx.update(|cx| {
                 cx.open_window(gpui::WindowOptions::default(), |_, cx| {
@@ -3087,6 +3136,32 @@ mod card_view_tests {
                 {"label": "Skip it", "description": "Not this time"},
             ],
         }]})
+    }
+
+    #[gpui::test]
+    fn collapsed_question_hides_answers_and_ignores_number_keys(cx: &mut gpui::TestAppContext) {
+        let mut session = Session::holding("AskUserQuestion", registry_question(false), cx);
+        session.click("approval-question-collapse");
+        assert!(session.bounds("approval-option-label-1").is_none());
+        assert!(session.bounds("approval-question-footer").is_none());
+        assert!(session.drawn("approval-question-card").size.height <= px(44.0));
+        session.focus("collapse");
+        session.cx.simulate_keystrokes("2");
+        session.settle();
+        assert!(session.responses().is_empty());
+
+        session.click("approval-question-collapse");
+        session.drawn("approval-option-label-1");
+        session.drawn("approval-question-footer");
+        session.focus("collapse");
+        session.cx.simulate_keystrokes("2");
+        session.settle();
+        let responses = session.responses();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(
+            responses[0].answers.as_ref().unwrap()["How far should the registry listing go?"],
+            "Only the official registry"
+        );
     }
 
     #[gpui::test]

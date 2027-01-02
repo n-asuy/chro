@@ -1825,9 +1825,9 @@ impl ChroShell {
             "Add host".to_string()
         };
         let description = match (ssh, ja) {
-            (true, true) => "SSH でログインできるマシンで Codex か Claude Code を動かします。API キーは不要です。",
+            (true, true) => "SSH でログインできるホスト上で Codex または Claude Code を実行します。API キーは不要です。",
             (true, false) => "Run Codex or Claude Code on a machine you can log in to over SSH. No API key is needed.",
-            (false, true) => "Hermes エージェントの HTTP API に API キーで接続します。",
+            (false, true) => "API キーを使って Hermes エージェントの HTTP API に接続します。",
             (false, false) => "Connect to a Hermes agent's HTTP API with its API key.",
         };
         let mut body = div().flex().flex_col().gap(px(12.0)).child(
@@ -1905,7 +1905,7 @@ impl ChroShell {
                         self.text(T::RemoteHostFieldAddress)
                     },
                     ssh.then_some(if ja {
-                        "エイリアスか user@host[:port]"
+                        "エイリアスまたは user@host[:port]"
                     } else {
                         "alias or user@host[:port]"
                     }),
@@ -1920,7 +1920,7 @@ impl ChroShell {
                         .gap(px(12.0))
                         .child(labeled(
                             if ja {
-                                "リモート作業ディレクトリ"
+                                "接続先の作業ディレクトリ"
                             } else {
                                 "Remote working directory"
                             },
@@ -2005,7 +2005,7 @@ impl ChroShell {
                         .text_color(p::muted())
                         .child(crate::icons::spinner(12.0, p::muted()))
                         .child(if ja {
-                            "SSH で接続を確認しています…"
+                            "SSH 接続を確認しています…"
                         } else {
                             "Checking the SSH connection…"
                         }),
@@ -2100,7 +2100,7 @@ impl ChroShell {
                 .text_color(p::muted())
                 .child(crate::icons::spinner(11.0, p::muted()))
                 .child(if ja {
-                    "~/.ssh/config を読んでいます…"
+                    "~/.ssh/config を読み込んでいます…"
                 } else {
                     "Reading ~/.ssh/config…"
                 })
@@ -2108,7 +2108,7 @@ impl ChroShell {
             SshCandidates::Failed(error) => div()
                 .text_color(p::error_text())
                 .child(if ja {
-                    format!("~/.ssh/config を読めませんでした: {error}")
+                    format!("~/.ssh/config を読み込めませんでした（{error}）")
                 } else {
                     format!("Couldn't read ~/.ssh/config: {error}")
                 })
@@ -2116,7 +2116,7 @@ impl ChroShell {
             SshCandidates::Ready(aliases) if aliases.is_empty() => div()
                 .text_color(p::quiet_text())
                 .child(if ja {
-                    "~/.ssh/config に未登録のホストはありません。"
+                    "~/.ssh/config から追加できるホストはありません。"
                 } else {
                     "~/.ssh/config has no hosts that aren't added yet."
                 })

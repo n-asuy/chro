@@ -239,7 +239,7 @@ impl ChroShell {
         let t = |ja, en| localized(self.locale(), ja, en);
         let panel = &self.settings_state.plugins;
         let description = t(
-            "採否ルールと入口コネクタを追加できます。リポジトリの .chro/plugins/ は内容ごとに信頼を確認するまで動きません。秘密値はキーチェーンに保存します。",
+            "承認ルールと受信コネクタを追加できます。リポジトリの .chro/plugins/ にある各プラグインは、現在の内容を信頼するまで無効です。シークレットはキーチェーンに保存します。",
             "Add approval rules and intake connectors. Repository plugins stay off until you trust their exact contents. Secrets are stored in the keychain.",
         );
         let header = settings_page_header(t("プラグイン", "Plugins"), Some(description.into()));
@@ -300,7 +300,7 @@ impl ChroShell {
                 t("この Mac とリポジトリ", "This Mac and repository").to_owned()
             };
             let description = if self.locale() == Locale::Ja {
-                format!("{location} · 未信頼 {count} 件 · 信頼するまで無効")
+                format!("{location} · {count} 件は信頼するまで無効です")
             } else {
                 format!("{location} · {count} untrusted · Off until trusted")
             };
@@ -358,7 +358,7 @@ impl ChroShell {
         for (kind, title, desc) in [
             (
                 PluginKind::Policy,
-                t("採否ルール", "Approval rules"),
+                t("承認ルール", "Approval rules"),
                 t(
                     "エージェントの操作を止める条件",
                     "When to stop an agent's action",
@@ -366,8 +366,8 @@ impl ChroShell {
             ),
             (
                 PluginKind::Connector,
-                t("入口コネクタ", "Intake connectors"),
-                t("自動実行トリガー", "Automation triggers"),
+                t("受信コネクタ", "Intake connectors"),
+                t("自動実行のトリガー", "Automation triggers"),
             ),
         ] {
             let rows = panel
@@ -402,7 +402,7 @@ impl ChroShell {
                     PluginKind::Connector => "connector",
                 };
                 let instructions = if self.locale() == Locale::Ja {
-                    format!("リポジトリの .chro/plugins/<id>/chro-plugin.toml に kind = \"{kind}\" の定義を置いて、再読み込みしてください。")
+                    format!("リポジトリの .chro/plugins/<id>/chro-plugin.toml に kind = \"{kind}\" を記述し、再読み込みしてください。")
                 } else {
                     format!("Add a manifest with kind = \"{kind}\" to .chro/plugins/<id>/chro-plugin.toml in the repository, then reload.")
                 };
@@ -465,7 +465,7 @@ impl ChroShell {
             format!(
                 "{} · {}",
                 source,
-                t("自動実行トリガー", "Automation trigger")
+                t("自動実行のトリガー", "Automation trigger")
             )
         };
         let open = rev.clone();
@@ -674,15 +674,18 @@ fn permissions(m: &Manifest, locale: Locale, detail: bool) -> Div {
             }
         } else {
             chips = chips.child(badge(
-                format!("{} {} · Keychain", t("秘密値", "Secrets"), keys.len()),
+                format!("{} {} · Keychain", t("シークレット", "Secrets"), keys.len()),
                 "asterisk",
             ));
         }
     } else if detail {
-        chips = chips.child(badge(t("秘密値なし", "No secrets").into(), "asterisk"));
+        chips = chips.child(badge(
+            t("シークレットなし", "No secrets").into(),
+            "asterisk",
+        ));
     }
     if !detail {
-        chips = chips.child(badge(t("宣言的", "Declarative").into(), "file-text"));
+        chips = chips.child(badge(t("宣言形式", "Declarative").into(), "file-text"));
     }
     chips
 }

@@ -514,7 +514,7 @@ impl ChroShell {
             })
             .child(icon("file-diff", 12.0, p::muted()))
             .child(if self.locale() == Locale::Ja {
-                "変更で開く"
+                "「変更」で開く"
             } else {
                 "Open in Changes"
             });

@@ -159,7 +159,7 @@ impl ChroShell {
         let status = if saving {
             self.text(T::SavingButton)
         } else if dirty {
-            "Edited"
+            self.ui_label("Edited", "未保存")
         } else {
             self.text(T::SavedButton)
         };
@@ -258,14 +258,14 @@ impl ChroShell {
                         .children([
                             self.file_csv_toolbar_button(
                                 "csv-add-row",
-                                "+ Row",
+                                self.ui_label("+ Row", "+ 行"),
                                 add_row_resource,
                                 FileCsvMutation::AddRow,
                                 cx,
                             ),
                             self.file_csv_toolbar_button(
                                 "csv-add-column",
-                                "+ Column",
+                                self.ui_label("+ Column", "+ 列"),
                                 add_column_resource,
                                 FileCsvMutation::AddColumn,
                                 cx,
@@ -372,13 +372,29 @@ impl ChroShell {
                         .border_color(p::card_border())
                         .text_size(px(10.0))
                         .text_color(p::muted())
-                        .child(format!("{row_count} rows"))
-                        .child(format!("{column_count} columns"))
-                        .child(format!(
-                            "Arrow keys navigate · Enter edits · {}/{} clipboard",
-                            secondary_shortcut("C"),
-                            secondary_shortcut("V")
-                        )),
+                        .child(if self.locale() == Locale::Ja {
+                            format!("{row_count} 行")
+                        } else {
+                            format!("{row_count} rows")
+                        })
+                        .child(if self.locale() == Locale::Ja {
+                            format!("{column_count} 列")
+                        } else {
+                            format!("{column_count} columns")
+                        })
+                        .child(if self.locale() == Locale::Ja {
+                            format!(
+                                "矢印キーで移動 · Enter で編集 · {} でコピー · {} で貼り付け",
+                                secondary_shortcut("C"),
+                                secondary_shortcut("V")
+                            )
+                        } else {
+                            format!(
+                                "Arrow keys navigate · Enter edits · {}/{} clipboard",
+                                secondary_shortcut("C"),
+                                secondary_shortcut("V")
+                            )
+                        }),
                 )
                 .into_any_element(),
         )
@@ -467,14 +483,24 @@ impl ChroShell {
             let read = self
                 .file_binary_path(&resource)
                 .map(|path| self.host.asset(path));
+            let ja = self.locale() == Locale::Ja;
             cx.spawn(async move |shell, cx| {
                 let bytes = match read {
                     Some(read) => match read.await {
                         Ok(response) if (200..300).contains(&response.status) => Ok(response.body),
-                        Ok(response) => Err(format!("Workbook HTTP status {}", response.status)),
+                        Ok(response) => Err(if ja {
+                            format!("ブックの取得時の HTTP ステータス {}", response.status)
+                        } else {
+                            format!("Workbook HTTP status {}", response.status)
+                        }),
                         Err(error) => Err(error.to_string()),
                     },
-                    None => Err("Workbook path is invalid".to_owned()),
+                    None => Err(if ja {
+                        "ブックのパスが正しくありません"
+                    } else {
+                        "Workbook path is invalid"
+                    }
+                    .to_owned()),
                 };
                 let result = cx
                     .background_executor()
@@ -482,7 +508,12 @@ impl ChroShell {
                         use calamine::Reader;
                         let bytes = bytes?;
                         if bytes.len() > 32 * 1024 * 1024 {
-                            return Err("Workbook is too large".into());
+                            return Err(if ja {
+                                "ブックが大きすぎます"
+                            } else {
+                                "Workbook is too large"
+                            }
+                            .into());
                         }
                         let mut workbook: calamine::Xlsx<_> =
                             calamine::Xlsx::new(std::io::Cursor::new(bytes))
@@ -493,7 +524,12 @@ impl ChroShell {
                             let range =
                                 workbook.worksheet_range(&name).map_err(|e| e.to_string())?;
                             if range.get_size().0.saturating_mul(range.get_size().1) > 200_000 {
-                                return Err("Worksheet is too large".into());
+                                return Err(if ja {
+                                    "シートが大きすぎます"
+                                } else {
+                                    "Worksheet is too large"
+                                }
+                                .into());
                             }
                             sheets.push(WorkbookSheet {
                                 name,

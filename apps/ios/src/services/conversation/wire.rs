@@ -980,7 +980,7 @@ mod tests {
         assert_eq!(policy.label(false), "Policy: Protect production (acme.db)");
         assert_eq!(
             policy.label(true),
-            "採否ルール: Protect production (acme.db)"
+            "承認ルール: Protect production (acme.db)"
         );
     }
 

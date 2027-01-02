@@ -42,7 +42,7 @@ impl ChroShell {
             .gap(px(6.0))
             .cursor_pointer()
             .hover(|style| style.bg(p::pressed()))
-            .tooltip_text(cx, "Copy command", 120)
+            .tooltip_text(cx, self.ui_label("Copy command", "コマンドをコピー"), 120)
             .on_click(cx.surface_listener(|shell, _, _, cx| shell.copy_cli_install(cx)))
             .child(
                 div()
@@ -76,7 +76,10 @@ impl ChroShell {
                 .text_size(px(if compact { 11.0 } else { 12.0 }))
                 .text_color(p::muted())
                 .child(if compact {
-                    "Install the chro CLI to drive tasks from your terminal:"
+                    self.ui_label(
+                        "Install the chro CLI to drive tasks from your terminal:",
+                        "ターミナルからタスクを操作するには、chro CLI をインストールしてください。",
+                    )
                 } else {
                     self.text(T::ChroCliNpmHint)
                 })
@@ -342,7 +345,7 @@ impl ChroShell {
                     .child(
                         div()
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .child("Agent skill"),
+                            .child(self.ui_label("Agent skill", "エージェントのスキル")),
                     )
                     .child(div().flex_1())
                     .child(
@@ -350,7 +353,7 @@ impl ChroShell {
                             .font_family(p::MONO_FONT)
                             .text_size(px(11.0))
                             .text_color(p::muted())
-                            .child("chro skill"),
+                            .child(self.ui_label("chro skill", "chro のスキル")),
                     ),
             )
             .child(

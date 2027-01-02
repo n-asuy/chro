@@ -6,6 +6,10 @@ mod backend;
 #[cfg(feature = "native")]
 pub use backend::*;
 #[cfg(feature = "native")]
+mod dictation;
+#[cfg(feature = "native")]
+pub use dictation::*;
+#[cfg(feature = "native")]
 mod legacy_data;
 #[cfg(feature = "native")]
 mod profile;

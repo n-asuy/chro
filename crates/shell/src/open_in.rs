@@ -99,6 +99,20 @@ pub struct OpenInOption {
     pub icon: OpenInIconId,
 }
 
+impl OpenInOption {
+    pub fn display_label(self, locale: ui_core::i18n::Locale) -> &'static str {
+        if locale == ui_core::i18n::Locale::Ja {
+            match self.label {
+                "Terminal" => return "ターミナル",
+                "File Explorer" => return "エクスプローラー",
+                "File Manager" => return "ファイルマネージャー",
+                _ => {}
+            }
+        }
+        self.label
+    }
+}
+
 /// The applications a workspace opens in on `platform`; none on the web,
 /// which has no local applications.
 pub fn options(platform: Platform) -> Vec<OpenInOption> {
@@ -187,6 +201,20 @@ pub fn error_description(
             .replace("{system}", system)
             .replace("{app}", label);
     }
+    if locale == ui_core::i18n::Locale::Ja {
+        match error.strip_prefix("i/o error: ").unwrap_or(error) {
+            "The workspace path must be absolute." => {
+                return "ワークスペースのパスは絶対パスで指定してください。".into()
+            }
+            "That Open in option is not available on Windows." => {
+                return format!("Windows では {label} で開けません。")
+            }
+            "That Open in option is not available on Linux." => {
+                return format!("Linux では {label} で開けません。")
+            }
+            _ => {}
+        }
+    }
     if error.encode_utf16().count() <= 180 {
         return error.into();
     }
@@ -207,6 +235,15 @@ mod tests {
 
     #[test]
     fn handoff_errors_explain_the_recovery_and_limit_other_messages() {
+        assert_eq!(
+            error_description(
+                "Editor",
+                "The workspace path must be absolute.",
+                ui_core::i18n::Locale::Ja,
+                Platform::Mac
+            ),
+            "ワークスペースのパスは絶対パスで指定してください。"
+        );
         let description = error_description(
             "Editor",
             "Open in failed with exit status: 1",

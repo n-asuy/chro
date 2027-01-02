@@ -4,3 +4,6 @@ docs/** export-ignore
 
 # Preserve byte-for-byte desktop document fixtures on Windows.
 crates/browser-view/testdata/desktop-documents/* text eol=lf
+
+# The CLI embeds these files and compares installed copies byte for byte.
+crates/cli/skill/** text eol=lf

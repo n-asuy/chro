@@ -2046,7 +2046,7 @@ impl ChroShell {
                         Role::Alert,
                         match locale {
                             Locale::En => "Agent detection failed",
-                            Locale::Ja => "エージェントを検出できませんでした",
+                            Locale::Ja => "エージェントが見つかりませんでした",
                         },
                         Some(error.to_owned()),
                         LogicalRect::new(x + 24.0, content_y + 280.0, content_width - 90.0, 42.0),
@@ -3412,7 +3412,8 @@ impl ChroShell {
                     let entries = self.projected_conversation_entries(tab.id, cx);
 
                     if entries.is_empty() {
-                        let (title, detail) = hydration_empty_state_copy(&self.hydration);
+                        let (title, detail) =
+                            hydration_empty_state_copy(&self.hydration, self.locale());
                         let degraded = matches!(self.hydration, HydrationState::Degraded(_));
                         let status_key = format!("{content_key}.hydration");
                         let status_detail = self
@@ -5094,7 +5095,7 @@ pub(super) fn conversation_entry_role_label(
         (Some(NormalizedEntryType::UserMessage), Locale::En) => "Message from you",
         (Some(NormalizedEntryType::UserMessage), Locale::Ja) => "あなたのメッセージ",
         (Some(NormalizedEntryType::AssistantMessage), Locale::En) => "Assistant response",
-        (Some(NormalizedEntryType::AssistantMessage), Locale::Ja) => "アシスタントの応答",
+        (Some(NormalizedEntryType::AssistantMessage), Locale::Ja) => "アシスタントの返信",
         (_, Locale::En) => "System message",
         (_, Locale::Ja) => "システムメッセージ",
     }

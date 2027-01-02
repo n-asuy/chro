@@ -209,7 +209,7 @@ impl ChroShell {
                 }
                 continue;
             }
-            let input = PromptInput::build(cx, "Start writing…");
+            let input = PromptInput::build(cx, self.ui_label("Start writing…", "ここに入力…"));
             let callback_resource = resource.clone();
             let shell = cx.weak_entity();
             input.update(cx, |input, cx| {
@@ -715,7 +715,15 @@ impl ChroShell {
         session.latest_mutations.remove(&overlay_key);
         if let Err(error) = outcome.result {
             session.query.overlay.remove(&overlay_key);
-            self.show_toast(format!("Failed to update property: {error}"), true, cx);
+            self.show_toast(
+                if self.locale() == Locale::Ja {
+                    format!("プロパティを更新できませんでした（{error}）")
+                } else {
+                    format!("Failed to update property: {error}")
+                },
+                true,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -1179,7 +1187,7 @@ impl ChroShell {
                 session.persist_queued = false;
             }
             self.show_toast(
-                "The .cbase source changed while view settings were saving. Your source was kept."
+                self.ui_label("The .cbase source changed while view settings were saving. Your source was kept.", "表示設定の保存中に .cbase ファイルが変更されたため、上書きせずに編集内容を残しました。")
                     .into(),
                 true,
                 cx,
@@ -3111,7 +3119,7 @@ impl ChroShell {
                     )
                 })
                 .collect();
-            let body_input = PromptInput::build(cx, "Start writing…");
+            let body_input = PromptInput::build(cx, self.ui_label("Start writing…", "ここに入力…"));
             let body_shell = cx.weak_entity();
             let body_resource = resource.clone();
             body_input.update(cx, |input, cx| {
@@ -3242,8 +3250,9 @@ impl ChroShell {
         let current_title = markdown_document_title(&resource.relative_path);
         let trimmed = value.trim();
         if trimmed.is_empty() {
+            let message = self.ui_label("Title is required", "タイトルを入力してください");
             if let Some(session) = self.file_views.frontmatter_editors.get_mut(&resource) {
-                session.title_error = Some("Title is required".into());
+                session.title_error = Some(message.into());
                 session
                     .title_input
                     .update(cx, |input, cx| input.set_content(current_title.clone(), cx));
@@ -3551,7 +3560,8 @@ impl ChroShell {
                 }
                 continue;
             }
-            let cell_input = crate::input_chrome::build_text_input(cx, "Cell value");
+            let cell_input =
+                crate::input_chrome::build_text_input(cx, self.ui_label("Cell value", "セルの値"));
             let callback_shell = cx.weak_entity();
             let callback_resource = resource.clone();
             cell_input.update(cx, |input, cx| {
@@ -4053,7 +4063,10 @@ impl ChroShell {
         cx: &mut Context<Self>,
     ) {
         if !self.file_editor_finds.contains_key(&resource) {
-            let input = crate::input_chrome::build_text_input(cx, "Find in file");
+            let input = crate::input_chrome::build_text_input(
+                cx,
+                self.ui_label("Find in file", "ファイル内を検索"),
+            );
             let change_shell = cx.weak_entity();
             let change_resource = resource.clone();
             let submit_shell = cx.weak_entity();
@@ -5166,7 +5179,12 @@ impl ChroShell {
             }
             FileTreeMenuAction::CopyRelativePath => {
                 cx.write_to_clipboard(ClipboardItem::new_string(menu.relative_path));
-                self.show_toast("Relative path copied".into(), false, cx);
+                self.show_toast(
+                    self.ui_label("Relative path copied", "相対パスをコピーしました")
+                        .into(),
+                    false,
+                    cx,
+                );
             }
             FileTreeMenuAction::CopyFullPath => match menu.scope {
                 backend_protocol::WorkspaceScope::Project(project_id) => {
@@ -5182,7 +5200,12 @@ impl ChroShell {
                         cx.write_to_clipboard(ClipboardItem::new_string(
                             path.to_string_lossy().to_string(),
                         ));
-                        self.show_toast("Absolute path copied".into(), false, cx);
+                        self.show_toast(
+                            self.ui_label("Absolute path copied", "絶対パスをコピーしました")
+                                .into(),
+                            false,
+                            cx,
+                        );
                     }
                 }
                 backend_protocol::WorkspaceScope::Run(run_id) => {
@@ -5458,10 +5481,22 @@ impl ChroShell {
                 self.api.refresh_file_document(resource.clone());
             }
             Err(error) => self.show_lasting_toast(
-                format!(
-                    "Failed to save file “{}”: {error}. {SAVE_FAILURE_ADVICE}",
-                    resource.relative_path
-                ),
+                {
+                    let advice = save_failure_advice(self.locale());
+                    if self.locale() == Locale::Ja {
+                        format!(
+                            "「{}」を保存できませんでした（{error}）。{SAVE_FAILURE_ADVICE}",
+                            resource.relative_path,
+                            SAVE_FAILURE_ADVICE = advice
+                        )
+                    } else {
+                        format!(
+                            "Failed to save file “{}”: {error}. {SAVE_FAILURE_ADVICE}",
+                            resource.relative_path,
+                            SAVE_FAILURE_ADVICE = advice
+                        )
+                    }
+                },
                 cx,
             ),
         }
@@ -5501,7 +5536,15 @@ impl ChroShell {
                     );
                 }
                 Err(error) => {
-                    self.show_toast(format!("Image upload failed: {error}"), true, cx);
+                    self.show_toast(
+                        if self.locale() == Locale::Ja {
+                            format!("画像をアップロードできませんでした（{error}）")
+                        } else {
+                            format!("Image upload failed: {error}")
+                        },
+                        true,
+                        cx,
+                    );
                 }
             }
             cx.notify();

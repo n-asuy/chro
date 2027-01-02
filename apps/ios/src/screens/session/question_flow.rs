@@ -174,7 +174,7 @@ impl QuestionFlow {
     pub fn hint(&self, japanese: bool) -> &'static str {
         match (self.current().multi_select, japanese) {
             (true, true) => "複数選択できます",
-            (false, true) => "選ぶとすぐに回答します",
+            (false, true) => "タップすると回答が確定します",
             (true, false) => "Select all that apply",
             (false, false) => "Tap to answer",
         }
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(flow.heading(), "2 questions");
         assert_eq!(flow.position_heading(), "2 questions · 1 / 2");
         assert_eq!(flow.hint(false), "Tap to answer");
-        assert_eq!(flow.hint(true), "選ぶとすぐに回答します");
+        assert_eq!(flow.hint(true), "タップすると回答が確定します");
         assert_eq!(tabs(&flow), ["[File]", "Question 2"]);
         assert_eq!(flow.pick(1), None);
         assert_eq!(tabs(&flow), ["File+", "[Question 2]"]);

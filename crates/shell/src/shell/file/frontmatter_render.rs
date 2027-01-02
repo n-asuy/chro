@@ -344,7 +344,11 @@ impl ChroShell {
                                             .bg(p::error_bg())
                                             .text_size(px(10.5))
                                             .text_color(p::error_text())
-                                            .child(format!("Invalid YAML frontmatter: {error}")),
+                                            .child(if self.locale() == Locale::Ja {
+                                                format!("YAML ヘッダーの形式が正しくありません（{error}）")
+                                            } else {
+                                                format!("Invalid YAML frontmatter: {error}")
+                                            }),
                                     )
                                 })
                                 .when_some(save_error, |column, error| {
@@ -356,7 +360,7 @@ impl ChroShell {
                                             .bg(p::error_bg())
                                             .text_size(px(10.5))
                                             .text_color(p::error_text())
-                                            .child(format!("Save failed: {error}. {SAVE_FAILURE_ADVICE}")),
+                                            .child(save_failure_message(self.locale(), &error)),
                                     )
                                 })
                                 .when_some(native_editor, |column, editor| {

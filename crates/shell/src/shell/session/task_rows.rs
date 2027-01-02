@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use ::workspace::TabId;
 use backend_protocol::{TaskId, TaskStatus};
+use ui_core::i18n::Locale;
 
 use crate::hydration::HydrationState;
 use crate::shell::PendingTaskOverlay;
@@ -188,7 +189,28 @@ pub(in crate::shell) fn derive_pending_task_title(prompt: &str) -> String {
 
 pub(in crate::shell) fn hydration_empty_state_copy(
     state: &HydrationState,
+    locale: Locale,
 ) -> (&'static str, &'static str) {
+    if locale == Locale::Ja {
+        return match state {
+            HydrationState::ShellOnly => ("Chro を起動中", "ローカルサービスを準備しています"),
+            HydrationState::LoadingMetadata => (
+                "ワークスペースを読み込み中",
+                "ローカルサーバーに接続しています",
+            ),
+            HydrationState::MetadataReady => {
+                ("セッションを準備中", "ワークスペースを読み込みました")
+            }
+            HydrationState::Ready => (
+                "何をしますか？",
+                "ファイルを添付したり、/ でスキルを選んだりできます。",
+            ),
+            HydrationState::Degraded(_) => (
+                "サーバーに接続できません",
+                "このタブを開いたまま、ローカルサービスの復旧後に再試行できます。",
+            ),
+        };
+    }
     match state {
         HydrationState::ShellOnly => ("Starting Chro", "Preparing local services"),
         HydrationState::LoadingMetadata => ("Loading workspace", "Connecting to the local backend"),

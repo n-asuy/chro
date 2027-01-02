@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::debug;
 
+use super::remote::RemoteSpeech;
 use super::segments::{conditioned, Segmenter};
 use super::worker::Speech;
 
@@ -95,6 +96,18 @@ impl Recording {
         expected: Vec<String>,
         on_words: Option<OnWords>,
     ) -> (Self, Feed) {
+        Self::spawn(Backend::Local(speech, expected), on_words)
+    }
+
+    pub(crate) fn start_remote(
+        speech: Arc<RemoteSpeech>,
+        language: Option<String>,
+        on_words: Option<OnWords>,
+    ) -> (Self, Feed) {
+        Self::spawn(Backend::Remote(speech, language), on_words)
+    }
+
+    fn spawn(backend: Backend, on_words: Option<OnWords>) -> (Self, Feed) {
         let (pieces, incoming) = mpsc::unbounded_channel();
         let cutter = Arc::new(Mutex::new(Cutter {
             segmenter: None,
@@ -102,8 +115,7 @@ impl Recording {
         }));
         let discarded = Arc::new(AtomicBool::new(false));
         let reader = Reader {
-            speech,
-            expected,
+            backend,
             cutter: Arc::clone(&cutter),
             discarded: Arc::clone(&discarded),
             on_words,
@@ -140,9 +152,13 @@ impl Recording {
     }
 }
 
+enum Backend {
+    Local(Arc<Speech>, Vec<String>),
+    Remote(Arc<RemoteSpeech>, Option<String>),
+}
+
 struct Reader {
-    speech: Arc<Speech>,
-    expected: Vec<String>,
+    backend: Backend,
     cutter: Arc<Mutex<Cutter>>,
     discarded: Arc<AtomicBool>,
     on_words: Option<OnWords>,
@@ -153,7 +169,12 @@ impl Reader {
         let started = std::time::Instant::now();
         let heard = conditioned(samples, rate);
         let prepared = started.elapsed();
-        let text = self.speech.transcribe(&heard, &self.expected).await;
+        let text = match &self.backend {
+            Backend::Local(speech, expected) => speech.transcribe(&heard, expected).await,
+            Backend::Remote(speech, language) => {
+                speech.transcribe(&heard, language.as_deref()).await
+            }
+        };
         debug!(
             "[dictation] read {:.1}s in {:?} (prepared in {prepared:?})",
             samples.len() as f64 / rate,

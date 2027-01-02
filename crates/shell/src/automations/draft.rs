@@ -784,11 +784,11 @@ impl CredentialFormError {
         let ja = locale == Locale::Ja;
         match self {
             Self::AppTokenInvalid if ja => {
-                "App-Level Token は xapp- で始まる値を入力してください。"
+                "App-Level Token には xapp- で始まる値を入力してください。"
             }
             Self::AppTokenInvalid => "Enter an App-Level Token starting with xapp-.",
             Self::BotTokenInvalid if ja => {
-                "Bot User OAuth Token は xoxb- で始まる値を入力してください。"
+                "Bot User OAuth Token には xoxb- で始まる値を入力してください。"
             }
             Self::BotTokenInvalid => "Enter a Bot User OAuth Token starting with xoxb-.",
         }

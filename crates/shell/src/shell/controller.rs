@@ -163,7 +163,10 @@ impl ChroShell {
         self.palette_input = palette_input;
 
         let file_query = self.file_search_input.read(cx).content().to_owned();
-        let file_search_input = crate::input_chrome::build_text_input(cx, FILE_SEARCH_PLACEHOLDER);
+        let file_search_input = crate::input_chrome::build_text_input(
+            cx,
+            locale.original_text(T::ComposerSearchPlaceholder),
+        );
         Self::configure_file_search_input(&file_search_input, cx.weak_entity(), cx);
         if !file_query.is_empty() {
             file_search_input.update(cx, |input, cx| input.set_content(file_query, cx));
@@ -1486,7 +1489,11 @@ impl ChroShell {
         if !self.updater.begin_check(user_initiated) {
             if user_initiated && matches!(self.updater.view, crate::updater::UpdateView::Disabled) {
                 self.show_toast(
-                    "Automatic updates are unavailable in this build.".into(),
+                    self.ui_label(
+                        "Automatic updates are unavailable in this build.",
+                        "このバージョンでは自動更新を利用できません。",
+                    )
+                    .into(),
                     true,
                     cx,
                 );
@@ -3162,9 +3169,14 @@ impl ChroShell {
                             .unwrap_or(PromptQueueKey::Pending(tab_id));
                         self.session_ui.prompt_queues.insert(key, retry_item);
                         self.session_ui.blocked_prompt_queues.insert(key);
-                        self.session_ui
-                            .prompt_errors
-                            .insert(tab_id, format!("Queued prompt could not be sent: {error}"));
+                        self.session_ui.prompt_errors.insert(
+                            tab_id,
+                            if self.locale() == Locale::Ja {
+                                format!("送信待ちのメッセージを送れませんでした（{error}）")
+                            } else {
+                                format!("Queued prompt could not be sent: {error}")
+                            },
+                        );
                     } else {
                         self.restore_failed_prompt(tab_id, pending.restoration, error, cx);
                     }
@@ -3195,9 +3207,14 @@ impl ChroShell {
                         };
                     }
                 });
-                self.session_ui
-                    .prompt_errors
-                    .insert(tab_id, format!("Failed to stop the run: {error}"));
+                self.session_ui.prompt_errors.insert(
+                    tab_id,
+                    if self.locale() == Locale::Ja {
+                        format!("実行を停止できませんでした（{error}）")
+                    } else {
+                        format!("Failed to stop the run: {error}")
+                    },
+                );
             }
         }
     }
@@ -8349,11 +8366,12 @@ impl ChroShell {
     /// only if that list is still open and still on the same search.
     fn fetch_archive_page(&mut self, request: archive_list::PageRequest, cx: &mut Context<Self>) {
         let Some(backend) = self.backend() else {
+            let message = self.ui_label(
+                "The server is not connected.",
+                "サーバーに接続していません。",
+            );
             if let Some(list) = &mut self.archive_list {
-                list.receive(
-                    request.generation,
-                    Err("The server is not connected.".into()),
-                );
+                list.receive(request.generation, Err(message.into()));
             }
             return;
         };
@@ -9144,6 +9162,25 @@ impl ChroShell {
         runtime_options::resolve_locks(has_task_run, is_sending)
     }
 
+    pub(super) fn localized_effort_value(
+        &self,
+        profile: &ExecutorProfileId,
+        models: &[ModelOption],
+    ) -> String {
+        if self.locale() == Locale::En {
+            return runtime_options::profile_reasoning_label(profile, models);
+        }
+        if let Some(effort) = &profile.reasoning_effort {
+            return self.effort_label(effort).into();
+        }
+        runtime_options::selected_model(profile, models)
+            .and_then(|model| model.default_effort.as_ref())
+            .map_or_else(
+                || "デフォルト".into(),
+                |effort| format!("デフォルト（{}）", self.effort_label(effort)),
+            )
+    }
+
     pub(super) fn runtime_pill_labels(&self, tab_id: TabId, cx: &App) -> (String, Option<String>) {
         // An SSH host runs its own agent and model; the pill names that agent.
         if let Some(agent) = self.remote_host_agent_for_tab(tab_id, cx) {
@@ -9151,11 +9188,37 @@ impl ChroShell {
         }
         match self.agents.read(cx).catalog() {
             ExecutorCatalogState::Loading => (self.text(T::LoadingMessage).into(), None),
-            ExecutorCatalogState::Failed(_) => ("Unavailable".into(), None),
+            ExecutorCatalogState::Failed(_) => {
+                (self.ui_label("Unavailable", "利用できません").into(), None)
+            }
             ExecutorCatalogState::Ready { .. } => self
                 .profile_for_tab(tab_id, cx)
                 .map(|profile| {
-                    runtime_options::pill_labels(profile, &self.agents.read(cx).runtime_models())
+                    let models = self.agents.read(cx).runtime_models();
+                    let (name, detail) = runtime_options::pill_labels(profile, &models);
+                    if self.locale() == Locale::En || detail.is_none() {
+                        return (name, detail);
+                    }
+                    let effort = profile
+                        .reasoning_effort
+                        .as_ref()
+                        .filter(|_| {
+                            !runtime_options::reasoning_options(profile, &models).is_empty()
+                        })
+                        .map(|value| self.effort_label(value));
+                    let fast = (profile.speed == Some(SpeedMode::Fast)
+                        && !runtime_options::speed_options(profile, &models).is_empty())
+                    .then_some("高速");
+                    (
+                        name,
+                        Some(
+                            effort
+                                .into_iter()
+                                .chain(fast)
+                                .collect::<Vec<_>>()
+                                .join(" · "),
+                        ),
+                    )
                 })
                 .unwrap_or_else(|| (self.text(T::AgentProfileUnknown).into(), None)),
         }
@@ -9175,20 +9238,28 @@ impl ChroShell {
                 let mut items = vec![RuntimeMenuItem::Axis {
                     view: RuntimeMenuView::Model,
                     label: self.text(T::ModelAxisLabel),
-                    value: runtime_options::model_label(profile, &models),
+                    value: if profile.model.is_none() {
+                        self.text(T::AgentsIsDefault).into()
+                    } else {
+                        runtime_options::model_label(profile, &models)
+                    },
                 }];
                 if !runtime_options::reasoning_options(profile, &models).is_empty() {
                     items.push(RuntimeMenuItem::Axis {
                         view: RuntimeMenuView::Effort,
                         label: self.text(T::EffortAxisLabel),
-                        value: runtime_options::profile_reasoning_label(profile, &models),
+                        value: self.localized_effort_value(profile, &models),
                     });
                 }
                 if !runtime_options::speed_options(profile, &models).is_empty() {
                     items.push(RuntimeMenuItem::Axis {
                         view: RuntimeMenuView::Speed,
                         label: self.text(T::SpeedAxisLabel),
-                        value: runtime_options::speed_label(profile.speed).into(),
+                        value: match profile.speed {
+                            Some(SpeedMode::Fast) => self.ui_label("Fast", "高速"),
+                            _ => self.text(T::AgentsIsDefault),
+                        }
+                        .into(),
                     });
                 }
                 items

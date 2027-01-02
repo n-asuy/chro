@@ -122,6 +122,7 @@ pub struct VoiceStatus {
 
 #[derive(Default)]
 pub struct State {
+    pub(crate) connection: Option<crate::dictation_control::Form>,
     pub flow: Flow,
     pub voice: Option<VoiceStatus>,
     pub subscribed: bool,
@@ -180,7 +181,12 @@ pub fn model_summary(model: &SpeechModel, total_bytes: u64, ja: bool) -> String 
                 .unwrap_or(0);
             format!("{}%", percent.min(100))
         }
-        SpeechModel::Failed(_) => if ja { "失敗" } else { "Failed" }.into(),
+        SpeechModel::Failed(_) => if ja {
+            "ダウンロード失敗"
+        } else {
+            "Failed"
+        }
+        .into(),
         SpeechModel::Installed => if ja { "準備完了" } else { "Ready" }.into(),
     }
 }
@@ -211,7 +217,10 @@ mod tests {
             "Failed"
         );
         assert_eq!(summary(SpeechModel::Installed, false), "Ready");
-        assert_eq!(summary(SpeechModel::Failed(String::new()), true), "失敗");
+        assert_eq!(
+            summary(SpeechModel::Failed(String::new()), true),
+            "ダウンロード失敗"
+        );
         assert_eq!(summary(SpeechModel::Installed, true), "準備完了");
         assert_eq!(
             model_summary(&SpeechModel::Downloading { received_bytes: 5 }, 0, false),

@@ -705,19 +705,26 @@ fn secondary_shortcut_uses_the_platform_modifier_label() {
 #[test]
 fn startup_empty_state_copy_is_shared_by_visual_and_native_trees() {
     assert_eq!(
-        hydration_empty_state_copy(&HydrationState::ShellOnly),
+        hydration_empty_state_copy(&HydrationState::Ready, Locale::Ja),
+        (
+            "何をしますか？",
+            "ファイルを添付したり、/ でスキルを選んだりできます。",
+        )
+    );
+    assert_eq!(
+        hydration_empty_state_copy(&HydrationState::ShellOnly, Locale::En),
         ("Starting Chro", "Preparing local services")
     );
     assert_eq!(
-        hydration_empty_state_copy(&HydrationState::LoadingMetadata),
+        hydration_empty_state_copy(&HydrationState::LoadingMetadata, Locale::En),
         ("Loading workspace", "Connecting to the local backend")
     );
     assert_eq!(
-        hydration_empty_state_copy(&HydrationState::MetadataReady),
+        hydration_empty_state_copy(&HydrationState::MetadataReady, Locale::En),
         ("Preparing session", "Workspace metadata is ready")
     );
     assert_eq!(
-        hydration_empty_state_copy(&HydrationState::Degraded("offline".into())),
+        hydration_empty_state_copy(&HydrationState::Degraded("offline".into()), Locale::En),
         (
             "Backend unavailable",
             "You can keep this tab open and retry after the local service recovers"
@@ -2123,7 +2130,7 @@ fn conversation_file_urls_refuse_remote_authorities_and_other_schemes() {
 
 /// A list item is painted as a marker cell plus the same inline element a
 /// paragraph gets, so the item's prose has to survive the inline pipeline with
-/// its marker (and any task box) dropped — that is what lets both shape at the
+/// its marker (and any task box) dropped. This lets both shape at the
 /// transcript's body size instead of the editor's.
 #[test]
 fn extensionless_file_candidates_keep_code_style_until_the_scoped_probe_resolves() {

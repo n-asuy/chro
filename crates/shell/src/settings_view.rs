@@ -1358,7 +1358,7 @@ mod pane_registry_tests {
                 "通知",
                 "モバイル",
                 "MCP",
-                "Agents",
+                "エージェント",
                 "Cloud・接続先",
                 "接続",
                 "プラグイン",

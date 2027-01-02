@@ -3,7 +3,7 @@
 //! Mirrors the `agent-browser` skill's `start_chrome_cdp_profile.sh`: a fresh
 //! `--user-data-dir` on its own debugging port. A dedicated profile sidesteps
 //! the Chrome 136+ default-profile CDP lockdown and the 144+ per-attach "Allow
-//! remote debugging" dialog entirely — the trade-off is that it does not carry
+//! remote debugging" dialog entirely. The trade-off is that it does not carry
 //! the user's logged-in sessions (that is the "attach to existing Chrome" path,
 //! deferred for the MVP).
 //!
@@ -11,8 +11,13 @@
 //! Preview CDP clients send no Origin and need no wildcard origin grant.
 
 use crate::error::{BrowserError, Result};
-use command_group::AsyncGroupChild;
-use std::{net::TcpListener, path::PathBuf, process::Stdio, sync::Mutex};
+#[cfg(not(target_os = "macos"))]
+use command_group::AsyncGroupChild as BrowserChild;
+#[cfg(target_os = "macos")]
+use macos::BrowserChild;
+#[cfg(not(target_os = "macos"))]
+use std::process::Stdio;
+use std::{net::TcpListener, path::PathBuf, sync::Mutex};
 
 static DEBUG_PORTS: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
@@ -44,7 +49,7 @@ pub struct LaunchConfig {
 
 /// A launched Chrome process plus the coordinates needed to connect.
 pub struct ChromeProcess {
-    child: AsyncGroupChild,
+    child: BrowserChild,
     pub port: u16,
     pub user_data_dir: PathBuf,
 }
@@ -52,8 +57,13 @@ pub struct ChromeProcess {
 impl ChromeProcess {
     /// Best-effort kill. Called on drop and on explicit shutdown.
     pub fn kill(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
+        #[cfg(target_os = "macos")]
+        self.child.kill();
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = self.child.start_kill();
+            let _ = self.child.try_wait();
+        }
         DEBUG_PORTS
             .lock()
             .unwrap()
@@ -74,7 +84,6 @@ pub fn launch(config: LaunchConfig, preview: bool) -> Result<ChromeProcess> {
         .map_err(|e| BrowserError::Launch(format!("create user-data-dir failed: {e}")))?;
     let port = free_port()?;
 
-    let mut cmd = process::tokio_command(&executable);
     let mut args = chrome_args(&config, port);
     if preview {
         // CDP clients without an Origin are accepted. Never trust a web page's Origin.
@@ -85,18 +94,20 @@ pub fn launch(config: LaunchConfig, preview: bool) -> Result<ChromeProcess> {
             )
         });
     }
-    cmd.args(args);
-
-    cmd.stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .stdin(Stdio::null());
-    // Chrome's own children outlive the parent on POSIX anyway; detach stdio so
-    // a full pipe never blocks the browser.
 
     let mut ports = DEBUG_PORTS.lock().unwrap();
-    let child = process::group(&mut cmd)
-        .kill_on_drop(true)
-        .spawn()
+    #[cfg(target_os = "macos")]
+    let spawned = macos::spawn(&executable, &args);
+    #[cfg(not(target_os = "macos"))]
+    let spawned = {
+        let mut cmd = process::tokio_command(&executable);
+        cmd.args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null());
+        process::group(&mut cmd).kill_on_drop(true).spawn()
+    };
+    let child = spawned
         .map_err(|e| BrowserError::Launch(format!("spawn {} failed: {e}", executable.display())))?;
 
     ports.push(port);
@@ -106,6 +117,172 @@ pub fn launch(config: LaunchConfig, preview: bool) -> Result<ChromeProcess> {
         port,
         user_data_dir: config.user_data_dir,
     })
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::{io, path::Path, ptr};
+
+    // Darwin's spawn attributes and file actions are opaque pointer handles.
+    type Handle = *mut c_void;
+    type Disclaim = unsafe extern "C" fn(*mut Handle, c_int) -> c_int;
+    const RTLD_DEFAULT: Handle = -2isize as Handle;
+    const POSIX_SPAWN_SETPGROUP: i16 = 0x0002;
+    const POSIX_SPAWN_CLOEXEC_DEFAULT: i16 = 0x4000;
+    const SIGKILL: c_int = 9;
+    const WNOHANG: c_int = 1;
+
+    unsafe extern "C" {
+        fn dlsym(handle: Handle, name: *const c_char) -> Handle;
+        fn posix_spawnattr_init(attr: *mut Handle) -> c_int;
+        fn posix_spawnattr_destroy(attr: *mut Handle) -> c_int;
+        fn posix_spawnattr_setflags(attr: *mut Handle, flags: i16) -> c_int;
+        fn posix_spawnattr_setpgroup(attr: *mut Handle, group: c_int) -> c_int;
+        fn posix_spawn_file_actions_init(actions: *mut Handle) -> c_int;
+        fn posix_spawn_file_actions_destroy(actions: *mut Handle) -> c_int;
+        fn posix_spawn_file_actions_addopen(
+            actions: *mut Handle,
+            fd: c_int,
+            path: *const c_char,
+            flags: c_int,
+            mode: u16,
+        ) -> c_int;
+        fn posix_spawn(
+            pid: *mut c_int,
+            path: *const c_char,
+            actions: *const Handle,
+            attr: *const Handle,
+            argv: *const *const c_char,
+            envp: *const *const c_char,
+        ) -> c_int;
+        fn kill(pid: c_int, signal: c_int) -> c_int;
+        fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    }
+
+    fn check(code: c_int) -> io::Result<()> {
+        match code {
+            0 => Ok(()),
+            _ => Err(io::Error::from_raw_os_error(code)),
+        }
+    }
+
+    pub(super) struct BrowserChild(Option<c_int>);
+
+    impl BrowserChild {
+        pub(super) fn kill(&mut self) {
+            let Some(pid) = self.0.take() else { return };
+            // SAFETY: spawn made this child its own group leader. Take its PID
+            // only once so Drop cannot signal a recycled process group.
+            unsafe {
+                let killed = kill(-pid, SIGKILL) == 0;
+                let mut options = WNOHANG;
+                loop {
+                    match waitpid(pid, ptr::null_mut(), options) {
+                        0 if killed => options = 0, // SIGKILL still in flight
+                        -1 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn spawn(path: &Path, args: &[String]) -> io::Result<BrowserChild> {
+        let mut command = vec![CString::new(path.as_os_str().as_bytes())?];
+        for arg in args {
+            command.push(CString::new(arg.as_bytes())?);
+        }
+        let mut environment = Vec::new();
+        for (mut key, value) in std::env::vars_os() {
+            key.push("=");
+            key.push(value);
+            environment.push(CString::new(key.as_bytes())?);
+        }
+        let pointers = |strings: &[CString]| {
+            strings
+                .iter()
+                .map(|s| s.as_ptr())
+                .chain([ptr::null()])
+                .collect::<Vec<_>>()
+        };
+        let argv = pointers(&command);
+        let envp = pointers(&environment);
+
+        // SAFETY: both null-terminated arrays and their strings live through
+        // spawn. Destroy each initialized handle even on configuration errors.
+        unsafe {
+            let symbol = dlsym(
+                RTLD_DEFAULT,
+                c"responsibility_spawnattrs_setdisclaim".as_ptr(),
+            );
+            if symbol.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "macOS process responsibility separation unavailable",
+                ));
+            }
+            let disclaim = std::mem::transmute::<Handle, Disclaim>(symbol);
+            let mut attr = ptr::null_mut();
+            let mut actions = ptr::null_mut();
+            check(posix_spawnattr_init(&mut attr))?;
+            if let Err(error) = check(posix_spawn_file_actions_init(&mut actions)) {
+                posix_spawnattr_destroy(&mut attr);
+                return Err(error);
+            }
+            let result = (|| {
+                // Attribute Chrome's app-data accesses to Chrome itself.
+                check(disclaim(&mut attr, 1))?;
+                check(posix_spawnattr_setflags(
+                    &mut attr,
+                    POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT,
+                ))?;
+                check(posix_spawnattr_setpgroup(&mut attr, 0))?;
+                for fd in 0..=2 {
+                    check(posix_spawn_file_actions_addopen(
+                        &mut actions,
+                        fd,
+                        c"/dev/null".as_ptr(),
+                        2, // O_RDWR
+                        0,
+                    ))?;
+                }
+                let mut pid = 0;
+                check(posix_spawn(
+                    &mut pid,
+                    argv[0],
+                    &actions,
+                    &attr,
+                    argv.as_ptr(),
+                    envp.as_ptr(),
+                ))?;
+                Ok(BrowserChild(Some(pid)))
+            })();
+            posix_spawn_file_actions_destroy(&mut actions);
+            posix_spawnattr_destroy(&mut attr);
+            result
+        }
+    }
+
+    #[test]
+    fn child_is_its_own_responsible_process() {
+        type Responsible = unsafe extern "C" fn(c_int) -> c_int;
+        // SAFETY: resolve the private libSystem query using its pid_t ABI.
+        let responsible = unsafe {
+            let symbol = dlsym(
+                RTLD_DEFAULT,
+                c"responsibility_get_pid_responsible_for_pid".as_ptr(),
+            );
+            assert!(!symbol.is_null());
+            std::mem::transmute::<Handle, Responsible>(symbol)
+        };
+        let mut child = spawn(Path::new("/bin/sleep"), &["30".into()]).unwrap();
+        let pid = child.0.unwrap();
+        let actual = unsafe { responsible(pid) };
+        child.kill();
+        assert_eq!(actual, pid);
+    }
 }
 
 /// The full Chrome argument list: fixed flags, then `--headless=new` when

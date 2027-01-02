@@ -287,18 +287,18 @@ impl ChroShell {
         let description = if review {
             if view.approved_sha256.is_some() {
                 t(
-                    "内容が変わりました。再度信頼するまで実行しません。",
+                    "プラグインの内容が変わりました。変更後の内容を信頼するまで実行しません。",
                     "The contents changed. The plugin stays off until trusted again.",
                 )
             } else {
                 t(
-                    "内容と要求権限を確認してください。信頼するまで実行しません。",
+                    "プラグインの内容と必要な権限を確認してください。信頼するまで実行しません。",
                     "Check the contents and permissions. The plugin stays off until trusted.",
                 )
             }
         } else {
             t(
-                "設定項目はマニフェストの [[settings]] で定義されています。秘密値はキーチェーンに保存し、空欄のままにすると変更されません。",
+                "設定項目はマニフェストの [[settings]] で定義されています。シークレットはキーチェーンに保存します。空欄のままなら、保存済みの値は変わりません。",
                 "Fields come from [[settings]]. Secrets are kept in the keychain. Leave them blank to keep existing values.",
             )
         };
@@ -312,8 +312,8 @@ impl ChroShell {
             .child(meta(description).text_size(px(12.5)).line_height(px(19.)));
         if review {
             let kind = match manifest.kind {
-                PluginKind::Policy => t("採否ルール", "Approval rules"),
-                PluginKind::Connector => t("入口コネクタ", "Intake connector"),
+                PluginKind::Policy => t("承認ルール", "Approval rules"),
+                PluginKind::Connector => t("受信コネクタ", "Intake connector"),
             };
             let mut rows = vec![
                 line(
@@ -324,11 +324,11 @@ impl ChroShell {
                         .child(view.plugin.clone()),
                 ),
                 line(t("種類", "Kind"), kind),
-                line(t("版", "Version"), manifest.version.clone()),
+                line(t("バージョン", "Version"), manifest.version.clone()),
                 line("SHA-256", digest(&view.sha256)),
             ];
             if let Some(old) = &view.approved_sha256 {
-                rows.push(line(t("前回の承認", "Last trusted"), digest(old)))
+                rows.push(line(t("前回信頼した内容", "Last trusted"), digest(old)))
             }
             body = body.child(group(rows));
         } else if !manifest.settings.is_empty() {

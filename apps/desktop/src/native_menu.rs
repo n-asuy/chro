@@ -245,50 +245,74 @@ fn menus_for(fullscreen: bool, locale: ui_core::i18n::Locale) -> Vec<Menu> {
         }),
         ToggleFullscreen,
     ));
+    let label = |en: &'static str, ja: &'static str| match locale {
+        ui_core::i18n::Locale::Ja => ja,
+        ui_core::i18n::Locale::En => en,
+    };
     let mut menus = vec![
         Menu {
             name: "Chro".into(),
             disabled: false,
             items: vec![
-                MenuItem::action("About Chro", AboutChro),
+                MenuItem::action(label("About Chro", "Chro について"), AboutChro),
                 MenuItem::separator(),
-                MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::os_submenu(label("Services", "サービス"), SystemMenuType::Services),
                 MenuItem::separator(),
-                MenuItem::action("Hide Chro", HideApplication),
-                MenuItem::action("Hide Others", HideOtherApplications),
-                MenuItem::action("Show All", ShowAllApplications),
+                MenuItem::action(label("Hide Chro", "Chro を非表示"), HideApplication),
+                MenuItem::action(label("Hide Others", "ほかを非表示"), HideOtherApplications),
+                MenuItem::action(label("Show All", "すべてを表示"), ShowAllApplications),
                 MenuItem::separator(),
-                MenuItem::action("Quit Chro", QuitApplication),
+                MenuItem::action(label("Quit Chro", "Chro を終了"), QuitApplication),
             ],
         },
         Menu {
-            name: "Edit".into(),
+            name: label("Edit", "編集").into(),
             disabled: false,
             items: vec![
-                MenuItem::os_action("Undo", ::shell::prompt_input::Undo, gpui::OsAction::Undo),
-                MenuItem::os_action("Redo", ::shell::prompt_input::Redo, gpui::OsAction::Redo),
-                MenuItem::separator(),
-                MenuItem::os_action("Cut", ::shell::prompt_input::Cut, gpui::OsAction::Cut),
-                MenuItem::os_action("Copy", ::shell::prompt_input::Copy, gpui::OsAction::Copy),
-                MenuItem::os_action("Paste", ::shell::prompt_input::Paste, gpui::OsAction::Paste),
                 MenuItem::os_action(
-                    "Select All",
+                    label("Undo", "取り消す"),
+                    ::shell::prompt_input::Undo,
+                    gpui::OsAction::Undo,
+                ),
+                MenuItem::os_action(
+                    label("Redo", "やり直す"),
+                    ::shell::prompt_input::Redo,
+                    gpui::OsAction::Redo,
+                ),
+                MenuItem::separator(),
+                MenuItem::os_action(
+                    label("Cut", "カット"),
+                    ::shell::prompt_input::Cut,
+                    gpui::OsAction::Cut,
+                ),
+                MenuItem::os_action(
+                    label("Copy", "コピー"),
+                    ::shell::prompt_input::Copy,
+                    gpui::OsAction::Copy,
+                ),
+                MenuItem::os_action(
+                    label("Paste", "ペースト"),
+                    ::shell::prompt_input::Paste,
+                    gpui::OsAction::Paste,
+                ),
+                MenuItem::os_action(
+                    label("Select All", "すべてを選択"),
                     ::shell::prompt_input::SelectAll,
                     gpui::OsAction::SelectAll,
                 ),
             ],
         },
         Menu {
-            name: "View".into(),
+            name: label("View", "表示").into(),
             disabled: false,
             items: view_items,
         },
         Menu {
-            name: "Window".into(),
+            name: label("Window", "ウインドウ").into(),
             disabled: false,
             items: vec![
-                MenuItem::action("Minimize", MinimizeWindow),
-                MenuItem::action("Zoom", ZoomWindow),
+                MenuItem::action(label("Minimize", "しまう"), MinimizeWindow),
+                MenuItem::action(label("Zoom", "拡大／縮小"), ZoomWindow),
                 MenuItem::separator(),
                 MenuItem::action(
                     locale.original_text(ui_core::i18n::TranslationKey::TabsNext),
@@ -299,10 +323,13 @@ fn menus_for(fullscreen: bool, locale: ui_core::i18n::Locale) -> Vec<Menu> {
                     PreviousTab,
                 ),
                 MenuItem::separator(),
-                MenuItem::action("Close Tab", CloseActiveTab),
-                MenuItem::action("Close Window", CloseWindow),
+                MenuItem::action(label("Close Tab", "タブを閉じる"), CloseActiveTab),
+                MenuItem::action(label("Close Window", "ウインドウを閉じる"), CloseWindow),
                 MenuItem::separator(),
-                MenuItem::action("Bring All to Front", BringAllWindowsToFront),
+                MenuItem::action(
+                    label("Bring All to Front", "すべてを手前に移動"),
+                    BringAllWindowsToFront,
+                ),
             ],
         },
     ];
@@ -537,6 +564,21 @@ mod tests {
                 Some("フルスクリーンを解除")
             ]
         );
+    }
+
+    #[test]
+    fn japanese_menus_include_app_edit_and_window_actions() {
+        let menus = menus_for(false, ui_core::i18n::Locale::Ja);
+        assert_eq!(
+            menus
+                .iter()
+                .map(|menu| menu.name.as_ref())
+                .collect::<Vec<_>>(),
+            ["Chro", "編集", "表示", "ウインドウ"]
+        );
+        assert!(labels(&menus[0].items).contains(&Some("Chro を終了")));
+        assert!(labels(&menus[1].items).contains(&Some("すべてを選択")));
+        assert!(labels(&menus[3].items).contains(&Some("タブを閉じる")));
     }
 
     #[test]

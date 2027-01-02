@@ -334,7 +334,7 @@ async fn failed_preflight_rejects_turn_and_cancelled_login_blocks_reuse() {
             .is_err()
     );
     stub(&guest, "exec /bin/cat");
-    let child = guest
+    let mut child = guest
         .start(
             command("codex", &["login", "--device-auth"]),
             None,
@@ -343,7 +343,13 @@ async fn failed_preflight_rejects_turn_and_cancelled_login_blocks_reuse() {
         )
         .await
         .unwrap();
-    drop(child);
+    // Reap the login before probing the lock. A signal exit must leave the
+    // lease quarantined even after the process has released its descriptors.
+    child.start_kill().unwrap();
+    assert_eq!(
+        child.wait().await.unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
     assert_eq!(
         CliStartLock::at(&guest.root, "codex").unwrap_err().kind(),
         ErrorKind::InvalidInput

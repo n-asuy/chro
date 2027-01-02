@@ -60,6 +60,30 @@ impl ChroShell {
                         &[],
                         None,
                     );
+                    let collapsed = self.session_ui.approval_collapsed.contains(&id);
+                    let label = if collapsed {
+                        CardText::ExpandQuestion
+                    } else {
+                        CardText::Collapse
+                    };
+                    tree.add_button(
+                        group,
+                        format!("{key}:collapse"),
+                        label.text(self.locale()),
+                        rect_for(&format!("{key}:collapse")),
+                        format!("{key}:collapse"),
+                        NodeState {
+                            disabled,
+                            ..NodeState::default()
+                        },
+                    );
+                    if collapsed {
+                        if self.approval_focused_control(&id, window).as_deref() == Some("collapse")
+                        {
+                            tree.set_focus(&format!("{key}:collapse"));
+                        }
+                        continue;
+                    }
                     for (row, option) in question.options.iter().enumerate() {
                         let rect = self
                             .session_ui
@@ -272,6 +296,9 @@ impl ChroShell {
         if self.session_ui.approval_submitting.contains(id) {
             return true;
         }
+        if self.session_ui.approval_collapsed.contains(id) && action != "collapse" {
+            return true;
+        }
         if event.action == accesskit::Action::Focus {
             if action == "other" {
                 if let Some(input) = self.session_ui.approval_other_inputs.get(id) {
@@ -300,6 +327,9 @@ impl ChroShell {
             return true;
         }
         match action {
+            "collapse" if matches!(prompt, ApprovalPrompt::Questions { .. }) => {
+                self.toggle_question(id, cx)
+            }
             "back" => self.back_question_approval(id, cx),
             "forward" => self.run_question_action(id, cx),
             "skip" => self.skip_question_approval(id, cx),

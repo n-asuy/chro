@@ -1,6 +1,7 @@
 fn invoke(home: &std::path::Path, args: &[&str]) -> std::process::Output {
     process::std_command(env!("CARGO_BIN_EXE_chro"))
         .env("HOME", home)
+        .env("USERPROFILE", home)
         .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("CODEX_HOME", home.join(".codex"))
         .args(args)
@@ -20,12 +21,20 @@ fn skill_commands_work_without_a_running_desktop_and_emit_the_json_envelope() {
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["result"]["dry_run"], true);
+    let canonical = home.path().join(".agents").join("skills").join("chro");
+    assert_eq!(report["result"]["skill"], serde_json::json!(canonical));
     assert_eq!(report["result"]["targets"][0]["harness"], "agents");
     assert_eq!(report["result"]["targets"][0]["outcome"], "installed");
     assert!(!home.path().join(".agents").exists());
 
     let output = invoke(home.path(), &["skill", "install", "--json"]);
     assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["result"]["targets"][1]["outcome"], "installed");
+    assert_eq!(
+        std::fs::read(canonical.join("SKILL.md")).unwrap(),
+        include_bytes!("../skill/SKILL.md")
+    );
     let output = invoke(home.path(), &["skill", "install", "--json", "--dry-run"]);
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["result"]["targets"][0]["outcome"], "unchanged");
@@ -42,6 +51,29 @@ fn skill_commands_work_without_a_running_desktop_and_emit_the_json_envelope() {
     let output = invoke(home.path(), &["--json", "skill", "show"]);
     let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(doc["result"]["markdown"], include_str!("../skill/guide.md"));
+}
+
+#[test]
+fn skill_home_prefers_home_then_userprofile() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    for (value, expected) in [
+        (home.path(), home.path()),
+        (std::path::Path::new(""), profile.path()),
+    ] {
+        let output = process::std_command(env!("CARGO_BIN_EXE_chro"))
+            .env("HOME", value)
+            .env("USERPROFILE", profile.path())
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .args(["skill", "install", "--dry-run", "--json"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let canonical = expected.join(".agents").join("skills").join("chro");
+        assert_eq!(report["result"]["skill"], serde_json::json!(canonical));
+    }
 }
 
 #[test]

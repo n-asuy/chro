@@ -233,6 +233,13 @@ impl ChroShell {
         .into_any_element()
     }
 
+    pub(in crate::shell) fn toggle_question(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.session_ui.approval_collapsed.remove(id) {
+            self.session_ui.approval_collapsed.insert(id.to_owned());
+        }
+        cx.notify();
+    }
+
     pub(in crate::shell) fn sync_approval_state(&mut self, cx: &mut Context<Self>) {
         let pending = self
             .sessions
@@ -253,6 +260,9 @@ impl ChroShell {
         self.session_ui
             .approval_completed
             .retain(|id| pending_ids.contains(id));
+        self.session_ui.approval_collapsed.retain(|id| {
+            pending_ids.contains(id) && !self.session_ui.approval_completed.contains(id)
+        });
         self.session_ui
             .approval_control_geometries
             .retain(|control, _| {
@@ -1315,6 +1325,17 @@ impl ChroShell {
 
         let key = event.keystroke.key.to_lowercase();
         let modifiers = event.keystroke.modifiers;
+        let focused_control = self.approval_focused_control(&approval_id, window);
+        if focused_control.as_deref() == Some("collapse")
+            && !modifiers.modified()
+            && matches!(key.as_str(), "enter" | "return" | "space")
+        {
+            self.toggle_question(&approval_id, cx);
+            return true;
+        }
+        if self.session_ui.approval_collapsed.contains(&approval_id) {
+            return false;
+        }
         let option_count = question.options.len();
         // The original always enables a free-text Other row for agent
         // questions, so it participates in the same row cursor.
@@ -1332,7 +1353,6 @@ impl ChroShell {
             .is_some_and(|input| input.read(cx).is_composing());
         let text_input_focused =
             self.native_text_input_focused(window, cx) || self.fluid_text_input_focused(window, cx);
-        let focused_control = self.approval_focused_control(&approval_id, window);
         let panel_focused = focused_control.is_some() || other_focused;
         let focused_row = focused_control
             .as_deref()

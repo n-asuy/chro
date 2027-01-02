@@ -276,7 +276,7 @@ pub struct ApprovalPolicy {
 impl ApprovalPolicy {
     pub fn label(&self, japanese: bool) -> String {
         let prefix = if japanese {
-            "採否ルール"
+            "承認ルール"
         } else {
             "Policy"
         };

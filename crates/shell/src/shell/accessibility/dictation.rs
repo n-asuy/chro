@@ -64,14 +64,34 @@ impl ChroShell {
         if !self.voice_supported() {
             return;
         }
-        tree.add_button(
-            parent,
-            format!("{key}.dictation.model"),
-            self.voice_text("Dictation model", "音声入力モデル"),
-            LogicalRect::new(bounds.x, bounds.y, bounds.width, 36.),
-            "dictation.model",
-            NodeState::default(),
-        );
+        self.append_painted_accessibility(tree, parent, "dictation");
+        let draft = self.dictation.connection.as_ref().map(|form| &form.draft);
+        if draft.is_some_and(|d| {
+            d.remote
+                && d.saved.env_override_url.is_none()
+                && !matches!(d.status, crate::dictation_control::Status::Saving)
+        }) {
+            for (id, _, rect) in self.painted_accessibility.in_scope("dictation.password") {
+                tree.add_password_input(
+                    parent,
+                    format!("{key}.{id}"),
+                    self.voice_text("API key (optional)", "シークレット（任意）"),
+                    rect,
+                    painted::control(&id),
+                    false,
+                );
+            }
+        }
+        if !draft.is_some_and(|d| d.remote) {
+            tree.add_button(
+                parent,
+                format!("{key}.dictation.model"),
+                self.voice_text("Dictation model", "音声認識モデル"),
+                LogicalRect::new(bounds.x, bounds.y, bounds.width, 36.),
+                "dictation.model",
+                NodeState::default(),
+            );
+        }
         let selected = self
             .draft_ui_state
             .get("chro:dictation-language")
@@ -81,7 +101,7 @@ impl ChroShell {
             String::new(),
             self.voice_text("Automatic", "自動").to_owned(),
         ))
-        .chain(self.dictation.languages().iter().cloned())
+        .chain(self.dictation_languages())
         .enumerate()
         {
             tree.add_button(
