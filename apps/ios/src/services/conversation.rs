@@ -65,16 +65,102 @@ pub const REPLAY_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::fro
 /// `conversationHistoryLoadFailed`.
 pub const LOAD_FAILED: &str = "Couldn't load conversation history";
 
+pub(crate) const PREFETCH_LIMIT: usize = 6;
+const WARM_LIMIT: usize = 8;
+const WARM_TTL: Duration = Duration::from_secs(90);
+
+// The navigator constructs a fresh service per screen. Link state channel
+// identity is shared by client clones and unique to this connection.
+struct Pool {
+    link: watch::Receiver<mobile_link::client::LinkState>,
+    state: Mutex<WarmState>,
+}
+
+#[derive(Default)]
+struct WarmState {
+    enabled: bool,
+    entries: Vec<WarmEntry>,
+    pending: Vec<String>,
+    worker: Option<AbortHandle>,
+}
+
+struct WarmEntry {
+    feed: ConversationFeed,
+    preferred: bool,
+}
+
+impl Pool {
+    fn for_client(client: &Client) -> Arc<Self> {
+        static POOLS: Mutex<Vec<Weak<Pool>>> = Mutex::new(Vec::new());
+        let link = client.link().states();
+        let mut pools = POOLS.lock().unwrap();
+        pools.retain(|weak| weak.strong_count() > 0);
+        if let Some(pool) = pools
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find(|p| p.link.same_channel(&link))
+        {
+            return pool;
+        }
+        let pool = Arc::new(Self {
+            link,
+            state: Mutex::default(),
+        });
+        pools.push(Arc::downgrade(&pool));
+        pool
+    }
+}
+
+impl Drop for WarmState {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.abort();
+        }
+    }
+}
+
+impl WarmState {
+    fn insert(&mut self, client: &Client, id: &str, preferred: bool) -> ConversationFeed {
+        let feed = ConversationFeed::start(client.clone(), id.to_owned());
+        if self.entries.len() == WARM_LIMIT {
+            // Keep the rest of the requested batch when filling a miss.
+            let oldest = if preferred {
+                self.entries.iter().position(|e| !e.preferred).unwrap_or(0)
+            } else {
+                0
+            };
+            self.entries.remove(oldest);
+        }
+        self.entries.push(WarmEntry {
+            feed: feed.clone(),
+            preferred,
+        });
+        feed
+    }
+
+    fn prune(&mut self) {
+        let now = Instant::now();
+        self.entries.retain(|entry| {
+            if Arc::strong_count(&entry.feed.owner) > 1 {
+                entry.feed.touch();
+            }
+            entry.feed.expires() > now
+        });
+    }
+}
+
 /// The conversation routes of one desktop.
 #[derive(Clone)]
 pub struct ConversationService {
     client: Client,
     calls: PanelCalls,
+    pool: Arc<Pool>,
 }
 
 impl ConversationService {
     pub fn new(client: Client) -> Self {
         Self {
+            pool: Pool::for_client(&client),
             calls: PanelCalls::new(client.clone()),
             client,
         }
@@ -84,9 +170,105 @@ impl ConversationService {
         &self.client
     }
 
-    /// Starts following `session_id`'s conversation; it stops when the feed is dropped.
+    /// A workspace opts in by warming its list. Standalone feeds keep
+    /// their original lifetime, ending with the last screen.
     pub fn open(&self, session_id: &str) -> ConversationFeed {
-        ConversationFeed::start(self.client.clone(), session_id.to_owned())
+        let mut state = self.pool.state.lock().unwrap();
+        if !state.enabled {
+            return ConversationFeed::start(self.client.clone(), session_id.to_owned());
+        }
+        state.prune();
+        state.pending.retain(|id| id != session_id);
+        if let Some(index) = state
+            .entries
+            .iter()
+            .position(|e| e.feed.shared.session_id == session_id)
+        {
+            let entry = state.entries.remove(index);
+            entry.feed.touch();
+            let mut feed = entry.feed.clone();
+            feed.receiver.mark_unchanged();
+            state.entries.push(entry);
+            return feed;
+        }
+        let feed = state.insert(&self.client, session_id, false);
+        self.schedule(&mut state);
+        feed
+    }
+
+    pub fn warm(&self, session_ids: &[String]) {
+        let mut state = self.pool.state.lock().unwrap();
+        state.enabled = true;
+        state.prune();
+        for entry in &mut state.entries {
+            entry.preferred = false;
+        }
+        let mut pending = Vec::new();
+        for id in session_ids.iter().take(PREFETCH_LIMIT) {
+            if let Some(entry) = state
+                .entries
+                .iter_mut()
+                .find(|e| e.feed.shared.session_id == *id)
+            {
+                entry.preferred = true;
+                entry.feed.touch();
+            } else if !pending.contains(id) {
+                pending.push(id.clone());
+            }
+        }
+        if state.pending != pending {
+            state.pending = pending;
+            self.schedule(&mut state);
+        }
+    }
+
+    fn schedule(&self, state: &mut WarmState) {
+        if let Some(worker) = state.worker.take() {
+            worker.abort();
+        }
+        let weak = Arc::downgrade(&self.pool);
+        let client = self.client.clone();
+        let worker = self.client.runtime().spawn(async move {
+            loop {
+                let deadline = {
+                    let Some(pool) = weak.upgrade() else { return };
+                    let mut state = pool.state.lock().unwrap();
+                    state.prune();
+                    if !state.pending.is_empty() {
+                        let id = state.pending.remove(0);
+                        state.insert(&client, &id, true);
+                    }
+                    if state.pending.is_empty() {
+                        let Some(next) = state.entries.iter().map(|e| e.feed.expires()).min()
+                        else {
+                            return;
+                        };
+                        next
+                    } else {
+                        Instant::now() + Duration::from_millis(60)
+                    }
+                };
+                tokio::time::sleep_until(deadline).await;
+            }
+        });
+        state.worker = Some(worker.abort_handle());
+    }
+
+    pub fn evict(&self, session_id: &str) {
+        let mut state = self.pool.state.lock().unwrap();
+        state.pending.retain(|id| id != session_id);
+        state
+            .entries
+            .retain(|e| e.feed.shared.session_id != session_id);
+        if state.entries.is_empty() && state.pending.is_empty() {
+            if let Some(worker) = state.worker.take() {
+                worker.abort();
+            }
+        }
+    }
+
+    pub fn clear_warm(&self) {
+        *self.pool.state.lock().unwrap() = WarmState::default();
     }
 
     /// Sends the next turn; while a turn runs or messages wait, the message
@@ -752,13 +934,22 @@ async fn read_older_page(feed: &Weak<Shared>) -> bool {
 }
 
 /// One session's conversation, kept current while it is held. Dropping it
-/// stops every stream it reads.
+/// stops every stream once the pool and all screens release it.
+#[derive(Clone)]
 pub struct ConversationFeed {
+    owner: Arc<FeedOwner>,
     shared: Arc<Shared>,
     receiver: watch::Receiver<SessionConversation>,
 }
 
-impl Drop for ConversationFeed {
+// Stream tasks may temporarily hold Shared themselves. Only feed handles
+// keep this guard alive, so an outstanding read cannot delay cancellation.
+struct FeedOwner {
+    expires: Mutex<Instant>,
+    shared: Arc<Shared>,
+}
+
+impl Drop for FeedOwner {
     fn drop(&mut self) {
         let mut state = self.shared.state.lock().unwrap();
         state.closed = true;
@@ -772,7 +963,22 @@ impl Drop for ConversationFeed {
     }
 }
 
+impl Drop for ConversationFeed {
+    fn drop(&mut self) {
+        // A long reading session gets the full idle interval after Back.
+        self.touch();
+    }
+}
+
 impl ConversationFeed {
+    fn touch(&self) {
+        *self.owner.expires.lock().unwrap() = Instant::now() + WARM_TTL;
+    }
+
+    fn expires(&self) -> Instant {
+        *self.owner.expires.lock().unwrap()
+    }
+
     fn start(client: Client, session_id: String) -> Self {
         let (sender, receiver) = watch::channel(SessionConversation::new(session_id.clone()));
         let shared = Arc::new(Shared {
@@ -799,7 +1005,14 @@ impl ConversationFeed {
             shared.spawn(load_facts(weak.clone())),
         ];
         shared.state.lock().unwrap().tasks = tasks;
-        Self { shared, receiver }
+        Self {
+            owner: Arc::new(FeedOwner {
+                expires: Mutex::new(Instant::now() + WARM_TTL),
+                shared: shared.clone(),
+            }),
+            shared,
+            receiver,
+        }
     }
 
     /// The conversation now.

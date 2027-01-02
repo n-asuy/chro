@@ -104,6 +104,8 @@ fn send_controls(
             submit("composer-send", "arrow-up-sw3", enabled, cx).into_any_element()
         }
         SendControls::Running { can_queue } => div()
+            .flex_none()
+            .items_end()
             .flex()
             .flex_row()
             .when(can_queue, |row| {

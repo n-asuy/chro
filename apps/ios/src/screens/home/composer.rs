@@ -1105,6 +1105,7 @@ impl ComposerView {
             // The tray behind the card must not show through it.
             .when(over_tray, |card| card.bg(p.bg))
             .id("composer-card")
+            .flex_none()
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -1128,6 +1129,7 @@ impl ComposerView {
                 let press_input = input.clone();
                 div()
                     .id("composer-editor")
+                    .flex_none()
                     .relative()
                     .px(px(8.))
                     .min_h(px(24.))
@@ -1154,6 +1156,7 @@ impl ComposerView {
                 div()
                     // The buttons' circles, not their larger targets, meet
                     // the card's padding.
+                    .flex_none()
                     .h(px(ROUND))
                     .mx(px((ROUND - ROUND_TARGET) / 2.))
                     .flex()
@@ -1236,6 +1239,7 @@ fn round_target(id: &'static str) -> gpui::Stateful<gpui::Div> {
 
 pub fn round_button(id: &'static str, face: RoundButton, cx: &App) -> gpui::Stateful<gpui::Div> {
     let p = cx.palette();
+    let enabled = matches!(face, RoundButton::Solid(_));
     let (fill, face) = match face {
         RoundButton::Solid(glyph) => (
             p.primary,
@@ -1255,15 +1259,33 @@ pub fn round_button(id: &'static str, face: RoundButton, cx: &App) -> gpui::Stat
             fluid_ui::spinner::spinner(p.bg, 16.).into_any_element(),
         ),
     };
-    round_target(id).child(
-        div()
-            .size(px(ROUND))
-            .rounded(px(ROUND / 2.))
-            .bg(fill)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(face),
+    use gpui::AnimationExt;
+    let circle = div()
+        .size(px(ROUND))
+        .rounded_full()
+        .bg(fill)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(face);
+    let target = round_target(id);
+    if !enabled {
+        return target.child(circle);
+    }
+    // Keep the hit region fixed while the visible circle presses inward.
+    target.group(id).child(
+        circle
+            .id("send-face")
+            .group_active(id, |style| style.size(px(ROUND - 4.)).opacity(0.78))
+            .with_animation(
+                "send-ready",
+                gpui::Animation::new(std::time::Duration::from_millis(125)),
+                |face, t| {
+                    let remaining = (1. - t).powi(3);
+                    face.size(px(ROUND - 3. * remaining))
+                        .opacity(1. - 0.35 * remaining)
+                },
+            ),
     )
 }
 

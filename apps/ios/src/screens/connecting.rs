@@ -2,7 +2,7 @@
 //! app's mark at launch, a tab's outline while connecting, and why the
 //! desktop may not be answering once it has been silent for a while.
 use crate::services::connection::Attempt;
-use crate::shell::tabs::covered_bottom;
+use crate::shell::tabs::covered_bottom_for_window;
 use crate::shell::Tab;
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::elevation::control_fill;
@@ -73,7 +73,7 @@ pub fn connecting_trailing(cx: &App) -> AnyElement {
 }
 
 /// A tab under its one-line header, `Connecting…` at the header's end.
-fn page(tab: Tab, body: AnyElement, window: &Window, cx: &App) -> gpui::Div {
+fn page(tab: Tab, body: AnyElement, window: &mut Window, cx: &App) -> gpui::Div {
     div()
         .size_full()
         .flex()
@@ -87,13 +87,13 @@ fn page(tab: Tab, body: AnyElement, window: &Window, cx: &App) -> gpui::Div {
                 .min_h_0()
                 .overflow_y_scroll()
                 .px(px(8.))
-                .pb(covered_bottom(&window.insets()) + px(24.))
+                .pb(covered_bottom_for_window(window) + px(24.))
                 .child(body),
         )
 }
 
 /// The tab's outline while its content is on the way.
-pub fn connecting_page(tab: Tab, window: &Window, cx: &App) -> impl IntoElement {
+pub fn connecting_page(tab: Tab, window: &mut Window, cx: &App) -> impl IntoElement {
     let p = cx.palette();
     let body = div()
         .debug_selector(|| "placeholder-rows".into())
@@ -178,7 +178,7 @@ pub struct Unreachable {
 pub fn unreachable_page(
     tab: Tab,
     desktop: Unreachable,
-    window: &Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let p = cx.palette().clone();

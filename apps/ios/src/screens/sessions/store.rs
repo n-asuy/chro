@@ -12,6 +12,7 @@ use crate::screens::system::run_notifications::{AlertSwitches, RunNotifier};
 use crate::services::automations::AutomationsModel;
 use crate::services::composer::ComposerService;
 use crate::services::connection::Connection;
+use crate::services::conversation::{ConversationService, PREFETCH_LIMIT};
 use crate::services::model::notify_on_change;
 use crate::services::onboarding::OnboardingService;
 use crate::services::projects::{ProjectRow, ProjectSummary, ProjectsService, ProjectsState};
@@ -90,12 +91,14 @@ pub struct Workspace {
     pub automations: AutomationsModel,
     /// Posts the local notifications of runs that end or wait while the app is away.
     run_notifier: Entity<RunNotifier>,
+    conversation: ConversationService,
     navigator: Option<WeakEntity<Navigator>>,
     /// The root tab shown under the pushed screens.
     tab: Tab,
     pub(super) pending_search: Option<String>,
     screens: Option<Screens>,
     sessions: SessionsSnapshot,
+    held_counts: std::cell::OnceCell<HashMap<String, usize>>,
     ui: UiSnapshot,
     rows: Arc<Vec<ProjectRow>>,
     projects: ProjectsState,
@@ -123,7 +126,8 @@ impl Workspace {
     pub fn new(client: Client, shell: Shell, cx: &mut Context<Self>) -> Self {
         let automations = AutomationsModel::new(client.clone());
         let connection = cx.new(|cx| Connection::new(client.clone(), cx));
-        let conversation = crate::services::conversation::ConversationService::new(client.clone());
+        let conversation = ConversationService::new(client.clone());
+        let mut states = client.link().states();
         let services = WorkspaceServices::new(client);
         services.sessions.start();
         let mut watches = Vec::new();
@@ -133,6 +137,25 @@ impl Workspace {
         watches.push(cx.spawn(async move |_, cx| {
             while let Some(notice) = notices.next().await {
                 toasts.update(cx, |toasts, cx| toasts.title(notice.text(), cx));
+            }
+        }));
+        watches.push(cx.spawn(async move |this, cx| {
+            while states.changed().await.is_ok() {
+                let connected = matches!(
+                    *states.borrow_and_update(),
+                    mobile_link::client::LinkState::Connected
+                );
+                if this
+                    .update(cx, |this, _| {
+                        this.conversation.clear_warm();
+                        if connected {
+                            this.prefetch();
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
             }
         }));
         let mut sessions = services.sessions.changes();
@@ -156,8 +179,12 @@ impl Workspace {
                 let snapshot = ui.borrow_and_update().clone();
                 if this
                     .update(cx, |this, cx| {
+                        let pins = std::mem::take(&mut this.preferences.pins);
                         this.ui = snapshot;
                         this.derive(cx);
+                        if pins != this.preferences.pins {
+                            this.prefetch();
+                        }
                         this.automations
                             .note_views(task_ids(&this.preferences.viewed_at));
                     })
@@ -182,8 +209,9 @@ impl Workspace {
                 }
             }
         }));
-        Self {
+        let workspace = Self {
             sessions: services.sessions.snapshot(),
+            held_counts: Default::default(),
             ui: services.ui.snapshot(),
             rows: services.projects.rows(),
             projects: ProjectsState::default(),
@@ -193,6 +221,7 @@ impl Workspace {
             shell,
             system: None,
             automations,
+            conversation: conversation.clone(),
             run_notifier: cx.new(|cx| RunNotifier::new(conversation, cx)),
             navigator: None,
             tab: Tab::default(),
@@ -209,7 +238,39 @@ impl Workspace {
             deleting: HashSet::new(),
             still_counted: HashMap::new(),
             _watches: watches,
+        };
+        workspace.prefetch();
+        workspace
+    }
+
+    fn prefetch(&self) {
+        if !self.sessions.received
+            || !matches!(
+                self.conversation.client().link().state(),
+                mobile_link::client::LinkState::Connected
+            )
+        {
+            return;
         }
+        let mut rows: Vec<_> = self
+            .held()
+            .filter(|s| s.status != crate::services::sessions::ARCHIVED_STATUS)
+            .collect();
+        let rank = |s: &&SessionSummary| {
+            std::cmp::Reverse((
+                s.awaiting_input,
+                s.is_running,
+                self.is_pinned(&s.id),
+                s.updated_at,
+            ))
+        };
+        if rows.len() > PREFETCH_LIMIT {
+            rows.select_nth_unstable_by_key(PREFETCH_LIMIT, rank);
+            rows.truncate(PREFETCH_LIMIT);
+        }
+        rows.sort_unstable_by_key(rank);
+        self.conversation
+            .warm(&rows.into_iter().map(|s| s.id.clone()).collect::<Vec<_>>());
     }
 
     #[cfg(test)]
@@ -220,8 +281,10 @@ impl Workspace {
     ) {
         // Keep the fake desktop's empty snapshots from replacing the fixture.
         self._watches.clear();
+        self.conversation.clear_warm();
         self.projects.open_projects = projects;
         self.projects.is_loaded = true;
+        self.held_counts.take();
         self.sessions.sessions = Arc::new(sessions);
         self.sessions.received = true;
         self.preferences.nest_delegations = true;
@@ -254,7 +317,20 @@ impl Workspace {
             let counted_out = before.saturating_sub(after);
             waiting.drain(..counted_out.min(waiting.len()));
         }
+        let live: HashSet<_> = snapshot
+            .sessions
+            .iter()
+            .filter(|s| s.status != crate::services::sessions::ARCHIVED_STATUS)
+            .map(|s| s.id.as_str())
+            .collect();
+        for session in self.sessions.sessions.iter() {
+            if !live.contains(session.id.as_str()) {
+                self.conversation.evict(&session.id);
+            }
+        }
+        self.held_counts.take();
         self.sessions = snapshot;
+        self.prefetch();
         // A run starting or ending anywhere changes an automation's last result and next run.
         self.automations.follow(
             self.sessions
@@ -427,15 +503,21 @@ impl Workspace {
 
     /// Live sessions of these projects the host has not sent yet.
     pub fn unheld(&self, project_ids: &[String]) -> usize {
+        let counts = self.held_counts.get_or_init(|| {
+            let mut counts = HashMap::new();
+            for session in self.sessions.sessions.iter() {
+                if let Some(count) = counts.get_mut(&session.project_id) {
+                    *count += 1;
+                } else {
+                    counts.insert(session.project_id.clone(), 1);
+                }
+            }
+            counts
+        });
         project_ids
             .iter()
             .map(|id| {
-                let held = self
-                    .sessions
-                    .sessions
-                    .iter()
-                    .filter(|s| &s.project_id == id)
-                    .count();
+                let held = counts.get(id).copied().unwrap_or_default();
                 self.sessions
                     .counts
                     .get(id)
@@ -950,6 +1032,7 @@ impl Workspace {
         if self.focused_session_id.as_deref() == Some(&session.id) {
             self.focused_session_id = None;
         }
+        self.conversation.evict(&session.id);
         self.close_session(&session.id, cx);
         cx.notify();
         true

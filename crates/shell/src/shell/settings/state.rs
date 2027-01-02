@@ -683,7 +683,14 @@ impl ChroShell {
         ) {
             self.settings_state.worktree_diagnostics_panel.cleanup = WorktreeCleanupState::Idle;
         }
-        self.settings_state.worktree_diagnostics_panel.load = WorktreeDiagnosticsLoadState::Loading;
+        // Collapsing the list clamps the outer settings scroll offset, so
+        // keep the previous rows until the new directory listing arrives.
+        let panel = &mut self.settings_state.worktree_diagnostics_panel;
+        if let WorktreeDiagnosticsLoadState::Ready(payload) = &mut panel.load {
+            payload.sizes = crate::services::WorktreeSizesState::Loading;
+        } else {
+            panel.load = WorktreeDiagnosticsLoadState::Loading;
+        }
         self.api
             .request_worktree_diagnostics(WorktreeDiagnosticsRequest {
                 generation: self.settings_state.worktree_diagnostics_panel.generation,
@@ -792,12 +799,17 @@ impl ChroShell {
         }
         match result.result {
             Ok(cleanup) => {
-                self.settings_state.worktree_diagnostics_panel.cleanup =
-                    WorktreeCleanupState::Succeeded(cleanup);
-                self.settings_state
-                    .worktree_diagnostics_panel
-                    .selected_paths
-                    .clear();
+                let panel = &mut self.settings_state.worktree_diagnostics_panel;
+                if let WorktreeDiagnosticsLoadState::Ready(payload) = &mut panel.load {
+                    let deleted: std::collections::HashSet<_> =
+                        cleanup.deleted_paths.iter().collect();
+                    payload
+                        .info
+                        .entries
+                        .retain(|entry| !deleted.contains(&entry.path));
+                }
+                panel.cleanup = WorktreeCleanupState::Succeeded(cleanup);
+                panel.selected_paths.clear();
                 self.ensure_worktree_diagnostics_loaded(true, cx);
                 let generation = self
                     .settings_state

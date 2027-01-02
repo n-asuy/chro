@@ -68,6 +68,21 @@ pub fn server_environment(
     environment
 }
 
+fn server_arguments(command: &mut std::process::Command, database: &Path) -> Result<()> {
+    #[cfg(all(test, unix))]
+    if command.get_program() == std::env::current_exe()? {
+        command
+            .args(["--exact", "server::tests::http_stand_in", "--nocapture"])
+            .env("CHRO_TEST_DATABASE", database);
+        return Ok(());
+    }
+    command
+        .arg("--db-path")
+        .arg(database)
+        .args(["--port", "0", "--no-open", "--mobile-port", "0"]);
+    Ok(())
+}
+
 /// How often a starting server's runtime file is looked for.
 const START_POLL: Duration = Duration::from_millis(50);
 
@@ -89,12 +104,12 @@ impl IsolatedServer {
         let errors = output
             .try_clone()
             .with_context(|| format!("share {}", log.display()))?;
-        let mut child = process::std_command(binary)
-            .arg("--db-path")
-            .arg(&database)
-            .args(["--port", "0", "--no-open", "--mobile-port", "0"])
+        let mut command = process::std_command(binary);
+        command
             .env_clear()
-            .envs(server_environment(std::env::vars_os(), profile, bundle))
+            .envs(server_environment(std::env::vars_os(), profile, bundle));
+        server_arguments(&mut command, &database)?;
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(output)
             .stderr(errors)
@@ -518,80 +533,111 @@ exec sleep 30
         assert!(error.contains("database is locked"), "{error}");
     }
 
-    /// A stand-in `chro-server`: publishes `runtime.json` next to
-    /// `--db-path` with its pid and port, records every request as a JSON
-    /// line in `requests.jsonl`, and imports a fixture document into an
-    /// SQLite table with the profile-relative repository made absolute, as
-    /// the real import does.
     #[cfg(unix)]
-    fn http_stand_in(directory: &Path) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-        // A framework python3 launcher can spawn the interpreter and wait.
-        // Resolve the running image in a short probe, then exec it directly
-        // so the HTTP listener is the very process we publish, kill and reap.
-        let script = directory.join("http-server.sh");
-        std::fs::write(
-            &script,
-            r#"#!/bin/sh
-set -e
-python=python3
-if [ "$(uname -s)" = Darwin ]; then
-    python=$(python3 -c '
-import ctypes, os
-path = ctypes.create_string_buffer(4096)
-size = ctypes.c_uint32(len(path))
-if ctypes.CDLL(None)._NSGetExecutablePath(path, ctypes.byref(size)):
-    raise RuntimeError("cannot resolve Python executable")
-print(os.fsdecode(path.value))
-')
-fi
-exec "$python" - "$@" <<'PYTHON'
-import http.server, json, os, sqlite3, sys
-database = sys.argv[sys.argv.index("--db-path") + 1]
-profile = os.path.dirname(database)
-class Handler(http.server.BaseHTTPRequestHandler):
-    def log_message(self, *arguments):
-        pass
-    def handle_one(self):
-        length = int(self.headers.get("Content-Length") or 0)
-        body = json.loads(self.rfile.read(length)) if length else None
-        with open(os.path.join(profile, "requests.jsonl"), "a") as log:
-            log.write(json.dumps({"method": self.command, "path": self.path,
-                                  "authorization": self.headers.get("Authorization"),
-                                  "body": body}) + "\n")
-        answer = {}
-        if self.path == "/rpc/parity/fixture":
-            connection = sqlite3.connect(database)
-            connection.execute("CREATE TABLE project_records (id TEXT, git_repo_path TEXT)")
-            for project in body["projects"]:
-                connection.execute("INSERT INTO project_records VALUES (?, ?)",
-                                   (project["id"], os.path.join(profile, project["repository"])))
-            connection.commit()
-            answer = {"projects": len(body["projects"])}
-        if self.path == "/auth/handoff":
-            answer = {"token": "handoff-1", "expires_in": 60}
-        data = json.dumps(answer).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
-    do_GET = do_POST = do_PUT = handle_one
-server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-runtime = {"runtime_id": "r", "pid": os.getpid(),
-           "url": "http://127.0.0.1:%d" % server.server_address[1],
-           "owner_token": "owner", "version": "0", "contract_rev": "0",
-           "started_at": "2026-12-05T00:00:00Z"}
-with open(os.path.join(profile, "runtime.json.partial"), "w") as file:
-    json.dump(runtime, file)
-os.rename(os.path.join(profile, "runtime.json.partial"), os.path.join(profile, "runtime.json"))
-server.serve_forever()
-PYTHON
-"#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-        script
+    fn import_projects(database: &Path, body: &Value) -> Result<Value> {
+        let profile = database.parent().unwrap();
+        let mut connection = rusqlite::Connection::open(database)?;
+        let transaction = connection.transaction()?;
+        transaction.execute(
+            "CREATE TABLE project_records (id TEXT, git_repo_path TEXT)",
+            [],
+        )?;
+        let projects = body["projects"].as_array().context("missing projects")?;
+        for project in projects {
+            let id = project["id"].as_str().context("missing project id")?;
+            let repo = project["repository"]
+                .as_str()
+                .context("missing repository")?;
+            transaction.execute(
+                "INSERT INTO project_records VALUES (?, ?)",
+                rusqlite::params![id, profile.join(repo).to_string_lossy()],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(json!({"projects": projects.len()}))
+    }
+
+    // Re-exec this test binary so the listener is the child we kill and reap.
+    #[cfg(unix)]
+    #[test]
+    fn http_stand_in() -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let Some(database) = std::env::var_os("CHRO_TEST_DATABASE") else {
+            let profile = tempfile::tempdir()?;
+            let server = IsolatedServer::start(
+                &std::env::current_exe()?,
+                profile.path(),
+                None,
+                &mut SystemPollClock::default(),
+                Duration::from_secs(10),
+            )?;
+            let address = server.url().strip_prefix("http://").unwrap().to_owned();
+            assert_eq!(server.child.id(), server.runtime().pid);
+            server.stop()?;
+            assert!(std::net::TcpStream::connect(address).is_err());
+            return Ok(());
+        };
+        let database = Path::new(&database);
+        let profile = database.parent().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        runtime_file::write_private_json(
+            &runtime_file::path_for_database(database),
+            &json!({
+                "runtime_id": "r", "pid": std::process::id(),
+                "url": format!("http://{}", listener.local_addr()?),
+                "owner_token": "owner", "version": "0", "contract_rev": "0",
+                "started_at": "2026-12-05T00:00:00Z"
+            }),
+        )?;
+        let mut log = std::fs::File::create(profile.join("requests.jsonl"))?;
+        for stream in listener.incoming() {
+            let mut stream = stream?;
+            let mut reader = BufReader::new(&stream);
+            let mut request = String::new();
+            reader.read_line(&mut request)?;
+            let mut parts = request.split_whitespace();
+            let method = parts.next().context("missing method")?;
+            let path = parts.next().context("missing path")?;
+            let mut authorization = None;
+            let mut length = 0;
+            for line in reader.by_ref().lines() {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                let (name, value) = line.split_once(':').context("invalid header")?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse()?;
+                } else if name.eq_ignore_ascii_case("authorization") {
+                    authorization = Some(value.trim().to_owned());
+                }
+            }
+            let mut bytes = vec![0; length];
+            reader.read_exact(&mut bytes)?;
+            let body = if bytes.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&bytes)?
+            };
+            let record = json!({
+                "method": method, "path": path, "authorization": authorization, "body": body
+            });
+            writeln!(log, "{record}")?;
+            let answer = match path {
+                FIXTURE_IMPORT_ROUTE => import_projects(database, &body)?,
+                "/auth/handoff" => json!({"token": "handoff-1", "expires_in": 60}),
+                _ => json!({}),
+            };
+            let data = answer.to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
+                data.len()
+            )?;
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -610,7 +656,7 @@ PYTHON
         let profile = directory.path().join("profile");
         std::fs::create_dir(&profile).unwrap();
         let server = IsolatedServer::start(
-            &http_stand_in(directory.path()),
+            &std::env::current_exe().unwrap(),
             &profile,
             None,
             &mut SystemPollClock::default(),
@@ -674,7 +720,7 @@ PYTHON
     fn materializing_twice_gives_identical_rows_and_revision() {
         let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/20261204-web-parity");
         let directory = tempfile::tempdir().unwrap();
-        let server = http_stand_in(directory.path());
+        let server = std::env::current_exe().unwrap();
         let mut profiles = Vec::new();
         for name in ["first", "second"] {
             let profile = directory.path().join(name);

@@ -33,6 +33,102 @@ use crate::settings_view::{
     SETTINGS_SECTION_GAP, SETTINGS_SECTION_TITLE_LINE_HEIGHT, SETTINGS_SECTION_TITLE_SIZE,
 };
 
+const WORKTREE_ROW_HEIGHT: f32 = 52.0;
+
+fn worktree_list_height(rows: usize) -> f32 {
+    rows.min(9) as f32 * WORKTREE_ROW_HEIGHT
+}
+
+fn worktree_listing(panel: &WorktreeDiagnosticsPanelState) -> (Vec<usize>, Vec<(&str, usize)>) {
+    let mut indices = Vec::new();
+    let mut counts = std::collections::HashMap::new();
+    for (index, entry) in panel.entries().iter().enumerate() {
+        if panel.shows(entry) {
+            indices.push(index);
+        }
+        if let Some(project) = entry.project.as_deref() {
+            *counts.entry(project).or_insert(0) += 1;
+        }
+    }
+    let mut projects: Vec<_> = counts.into_iter().collect();
+    projects.sort_unstable();
+    if let Some(&(project, count)) = projects.first() {
+        debug_assert_eq!(panel.project_entry_count(project), count);
+    }
+    (indices, projects)
+}
+
+#[cfg(test)]
+fn large_worktree_panel() -> WorktreeDiagnosticsPanelState {
+    let entries = (0..750)
+        .map(|i| backend_protocol::WorktreeEntryInfo {
+            path: format!("/wt/{i}"),
+            name: i.to_string(),
+            modified_at: None,
+            project: Some(format!("p{:02}", i % 12)),
+            activity: if i % 24 < 12 {
+                backend_protocol::WorktreeActivity::Active
+            } else {
+                backend_protocol::WorktreeActivity::Finished
+            },
+        })
+        .collect();
+    WorktreeDiagnosticsPanelState {
+        load: WorktreeDiagnosticsLoadState::Ready(crate::services::WorktreeDiagnosticsPayload {
+            info: backend_protocol::WorktreeInfoResponse {
+                base_dir: "/wt".into(),
+                entries,
+            },
+            sizes: crate::services::WorktreeSizesState::Loading,
+        }),
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn only_visible_worktrees_publish_toggle_and_delete_bounds(cx: &mut gpui::TestAppContext) {
+    let clock = std::rc::Rc::new(crate::shell::host::ManualClock::new());
+    let (shell, mut window) = crate::shell::test_host::open_window(clock, Default::default(), cx);
+    window.update(|_, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.settings_state.settings_modal_open = true;
+            shell.settings_state.settings_section =
+                crate::settings_view::SettingsSection::Developer;
+            shell.settings_state.worktree_diagnostics_panel = large_worktree_panel();
+            cx.notify();
+        });
+    });
+    window.run_until_parked();
+    window.update(|_, cx| {
+        let bounds = shell.read(cx).painted_accessibility.laid_out_bounds();
+        for action in ["toggle", "delete"] {
+            let prefix = format!("settings.worktree.{action}:");
+            let count = bounds.keys().filter(|key| key.starts_with(&prefix)).count();
+            assert_eq!(count, 9, "{action}");
+            for i in 0..9 {
+                let rect = bounds[&format!("{prefix}/wt/{i}")];
+                assert!(rect.width > 0.0 && rect.height > 0.0);
+            }
+        }
+    });
+}
+
+#[test]
+fn worktree_viewport_caps_height_and_keeps_global_chip_counts() {
+    assert_eq!(worktree_list_height(2), 104.0);
+    assert_eq!(worktree_list_height(2000), 468.0);
+    let panel = WorktreeDiagnosticsPanelState {
+        project_filter: Some("p11".into()),
+        finished_only: true,
+        ..large_worktree_panel()
+    };
+    let (indices, projects) = worktree_listing(&panel);
+    assert_eq!(projects.len(), 12);
+    assert_eq!(projects[11], ("p11", 62));
+    assert_eq!(indices, (23..750).step_by(24).collect::<Vec<_>>());
+}
+
 fn settings_section(heading: &'static str, description: Option<&'static str>) -> gpui::Div {
     div().w_full().flex().flex_col().gap(px(8.0)).child(
         div()
@@ -233,6 +329,7 @@ impl ChroShell {
             project.as_deref().unwrap_or_default()
         );
         let button = div()
+            .flex_none()
             .id(id)
             .focusable()
             .tab_stop(true)
@@ -2248,6 +2345,200 @@ impl ChroShell {
         .into_any_element()
     }
 
+    fn worktree_list(
+        &self,
+        indices: Vec<usize>,
+        cleaning: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let shell = cx.weak_entity();
+        let panel = &self.settings_state.worktree_diagnostics_panel;
+        let id = SharedString::from(format!(
+            "worktree-list-{:?}-{}",
+            panel.project_filter, panel.finished_only
+        ));
+        let height = worktree_list_height(indices.len());
+        gpui::uniform_list(id, indices.len(), move |range, _, cx| {
+            shell
+                .update(cx, |shell, cx| {
+                    let panel = &shell.settings_state.worktree_diagnostics_panel;
+                    let WorktreeDiagnosticsLoadState::Ready(payload) = &panel.load else {
+                        return Vec::new();
+                    };
+                    indices[range]
+                        .iter()
+                        .filter_map(|&index| {
+                            let entry = panel.entries().get(index)?;
+                            Some(shell.worktree_row(index, entry, &payload.sizes, cleaning, cx))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .w_full()
+        .h(px(height))
+        .flex_none()
+    }
+
+    fn worktree_row(
+        &self,
+        index: usize,
+        entry: &backend_protocol::WorktreeEntryInfo,
+        sizes: &crate::services::WorktreeSizesState,
+        cleaning: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let panel = &self.settings_state.worktree_diagnostics_panel;
+        let locale = self.locale();
+        let path = entry.path.clone();
+        let delete_path = entry.path.clone();
+        let selected = panel.selected_paths.contains(&entry.path);
+        let size = match sizes {
+            crate::services::WorktreeSizesState::Ready(sizes) => sizes
+                .sizes
+                .get(&entry.path)
+                .map(|bytes| format_byte_size(*bytes))
+                .unwrap_or_else(|| "—".into()),
+            crate::services::WorktreeSizesState::Loading => {
+                self.text(T::DeveloperWorktreeCalculatingSize).into()
+            }
+            crate::services::WorktreeSizesState::Failed(_) => "—".into(),
+        };
+        let activity_label = worktree_activity_label(entry.activity, locale);
+        let activity_color = match entry.activity {
+            backend_protocol::WorktreeActivity::Finished => p::muted(),
+            backend_protocol::WorktreeActivity::Active => p::blue(),
+            backend_protocol::WorktreeActivity::Unknown => p::chevron(),
+        };
+        self.laid_out_for(
+            vec![format!("settings.worktree.toggle:{}", entry.path)],
+            div()
+                .id(("worktree-entry", index))
+                .w_full()
+                .h(px(WORKTREE_ROW_HEIGHT))
+                .px(px(SETTINGS_ROW_PADDING_X))
+                .py(px(8.0))
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .border_t_1()
+                .border_color(p::card_border_alpha(0.3))
+                .when(selected, |row| row.bg(p::primary_alpha(0.08)))
+                .when(!cleaning, |row| {
+                    row.cursor_pointer()
+                        .hover(|style| style.bg(p::hover()))
+                        .on_click(cx.surface_listener(
+                            move |shell, event: &ClickEvent, _window, cx| {
+                                if event.standard_click() {
+                                    shell.toggle_worktree_cleanup_path(path.clone(), cx);
+                                }
+                            },
+                        ))
+                })
+                .child(
+                    div()
+                        .w(px(16.0))
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                        .text_color(if selected { p::blue() } else { p::muted() })
+                        .child(if selected { "☑" } else { "☐" }),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(SETTINGS_ROW_TITLE_SIZE))
+                                .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(p::text())
+                                .child(entry.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .font_family(p::MONO_FONT)
+                                .text_size(px(SETTINGS_META_SIZE))
+                                .line_height(px(SETTINGS_META_LINE_HEIGHT))
+                                .text_color(p::muted())
+                                .child(entry.path.clone()),
+                        ),
+                )
+                .when_some(entry.modified_at.as_deref(), |row, modified| {
+                    row.child(
+                        div()
+                            .text_size(px(SETTINGS_META_SIZE))
+                            .text_color(p::muted())
+                            .child(crate::settings_policy::worktree_modified_time(modified)),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .when_some(entry.project.clone(), |meta, project| {
+                            meta.child(
+                                div()
+                                    .text_size(px(SETTINGS_META_SIZE))
+                                    .text_color(p::muted())
+                                    .child(project),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_size(px(SETTINGS_META_SIZE))
+                                .text_color(activity_color)
+                                .child(activity_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
+                        .text_color(p::muted())
+                        .child(size),
+                )
+                .child(
+                    self.laid_out_for(
+                        vec![format!("settings.worktree.delete:{}", entry.path)],
+                        div()
+                            .id(("worktree-delete", index))
+                            .h(px(26.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.0))
+                            .border_1()
+                            .border_color(p::card_border())
+                            .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(p::error_text())
+                            .when(cleaning, |button| button.opacity(0.45))
+                            .when(!cleaning, |button| {
+                                button.on_click(cx.surface_listener(
+                                    move |shell, event: &ClickEvent, _window, cx| {
+                                        if event.standard_click() {
+                                            shell.confirm_worktree_cleanup(
+                                                vec![delete_path.clone()],
+                                                cx,
+                                            );
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
+                            })
+                            .child(self.text(T::DeleteButton)),
+                    ),
+                ),
+        )
+    }
+
     pub(super) fn worktree_diagnostics_content(&self, cx: &mut Context<Self>) -> AnyElement {
         let loading = matches!(
             self.settings_state.worktree_diagnostics_panel.load,
@@ -2305,10 +2596,13 @@ impl ChroShell {
                         self.text(T::WorktreeSizeUnavailable).into()
                     }
                 };
-                let visible = panel.visible_entries();
-                let selected_visible = panel.selected_visible_paths();
-                let all_selected = !visible.is_empty() && selected_visible.len() == visible.len();
-                let projects = panel.projects();
+                let (visible, projects) = worktree_listing(panel);
+                let selected_count = visible
+                    .iter()
+                    .filter(|&&i| panel.selected_paths.contains(&panel.entries()[i].path))
+                    .count();
+                let all_selected = !visible.is_empty() && selected_count == visible.len();
+
                 let finished_only = panel.finished_only;
                 let locale = self.locale();
                 div()
@@ -2366,7 +2660,7 @@ impl ChroShell {
                                 .border_t_1()
                                 .border_color(p::card_border_alpha(0.3))
                                 .when(projects.len() > 1, |row| {
-                                    let mut chips = div()
+                                    let mut chips = div().w_full().min_w_0().flex_wrap()
                                         .flex()
                                         .items_center()
                                         .gap(px(2.0))
@@ -2381,12 +2675,12 @@ impl ChroShell {
                                             Some(panel.entries().len()),
                                             cx,
                                         ));
-                                    for (index, project) in projects.iter().enumerate() {
+                                    for (index, (project, count)) in projects.into_iter().enumerate() {
                                         chips = chips.child(self.worktree_project_filter_button(
                                             SharedString::from(format!("worktree-project-{index}")),
-                                            Some(project.clone()),
-                                            project.clone().into(),
-                                            Some(panel.project_entry_count(project)),
+                                            Some(project.to_owned()),
+                                            project.to_owned().into(),
+                                            Some(count),
                                             cx,
                                         ));
                                     }
@@ -2450,7 +2744,6 @@ impl ChroShell {
                         )
                     })
                     .when(!visible.is_empty(), |list| {
-                        let delete_paths = selected_visible.clone();
                         list.child(
                             self.laid_out_for(vec!["settings.worktrees.select-all".into()], div()
                                 .id("worktree-select-all")
@@ -2476,12 +2769,12 @@ impl ChroShell {
                                         ))
                                 })
                                 .child(if all_selected { "☑" } else { "☐" })
-                                .child(if selected_visible.is_empty() {
+                                .child(if selected_count == 0 {
                                     self.text(T::DeveloperWorktreeSelectAll).to_owned()
                                 } else {
                                     self.text_with(
                                         T::DeveloperWorktreeSelectedCount,
-                                        &[("count", &selected_visible.len().to_string())],
+                                        &[("count", &selected_count.to_string())],
                                     )
                                 })
                                 .child(div().flex_1())
@@ -2505,8 +2798,12 @@ impl ChroShell {
                                                 button.cursor_pointer().on_click(cx.surface_listener(
                                                     move |shell, event: &ClickEvent, _window, cx| {
                                                         if event.standard_click() {
+                                                            let paths = shell.settings_state.worktree_diagnostics_panel.selected_visible_paths();
+                                                            if paths.len() != selected_count {
+                                                                return;
+                                                            }
                                                             shell.confirm_worktree_cleanup(
-                                                                delete_paths.clone(),
+                                                                paths,
                                                                 cx,
                                                             );
                                                             cx.stop_propagation();
@@ -2514,146 +2811,12 @@ impl ChroShell {
                                                     },
                                                 ))
                                             })
-                                            .child(if selected_visible.is_empty() { self.text(T::DeveloperWorktreeCleanupAll).to_owned() } else { self.text_with(T::DeveloperWorktreeCleanupSelected, &[("count", &selected_visible.len().to_string())]) })),
+                                            .child(if selected_count == 0 { self.text(T::DeveloperWorktreeCleanupAll).to_owned() } else { self.text_with(T::DeveloperWorktreeCleanupSelected, &[("count", &selected_count.to_string())]) })),
                                     )
                                 })),
                         )
-                        .children(visible.iter().enumerate().map(|(index, entry)| {
-                            let path = entry.path.clone();
-                            let delete_path = entry.path.clone();
-                            let selected = panel.selected_paths.contains(&entry.path);
-                            let size = match &payload.sizes {
-                                crate::services::WorktreeSizesState::Ready(sizes) => sizes
-                                    .sizes
-                                    .get(&entry.path)
-                                    .map(|bytes| format_byte_size(*bytes))
-                                    .unwrap_or_else(|| "—".into()),
-                                crate::services::WorktreeSizesState::Loading => self.text(T::DeveloperWorktreeCalculatingSize).into(),
-                                crate::services::WorktreeSizesState::Failed(_) => "—".into(),
-                            };
-                            let activity_label = worktree_activity_label(entry.activity, locale);
-                            let activity_color = match entry.activity {
-                                backend_protocol::WorktreeActivity::Finished => p::muted(),
-                                backend_protocol::WorktreeActivity::Active => p::blue(),
-                                backend_protocol::WorktreeActivity::Unknown => p::chevron(),
-                            };
-                            self.laid_out_for(vec![format!("settings.worktree.toggle:{}", entry.path)], div()
-                                .id(("worktree-entry", index))
-                                .min_h(px(48.0))
-                                .px(px(SETTINGS_ROW_PADDING_X))
-                                .py(px(8.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(10.0))
-                                .border_t_1()
-                                .border_color(p::card_border_alpha(0.3))
-                                .when(selected, |row| row.bg(p::primary_alpha(0.08)))
-                                .when(!cleaning, |row| {
-                                    row.cursor_pointer()
-                                        .hover(|style| style.bg(p::hover()))
-                                        .on_click(cx.surface_listener(
-                                            move |shell, event: &ClickEvent, _window, cx| {
-                                                if event.standard_click() {
-                                                    shell.toggle_worktree_cleanup_path(
-                                                        path.clone(),
-                                                        cx,
-                                                    );
-                                                }
-                                            },
-                                        ))
-                                })
-                                .child(
-                                    div()
-                                        .w(px(16.0))
-                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
-                                        .text_color(if selected { p::blue() } else { p::muted() })
-                                        .child(if selected { "☑" } else { "☐" }),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.0))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(SETTINGS_ROW_TITLE_SIZE))
-                                                .line_height(px(SETTINGS_ROW_TITLE_LINE_HEIGHT))
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(p::text())
-                                                .child(entry.name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_family(p::MONO_FONT)
-                                                .text_size(px(SETTINGS_META_SIZE))
-                                                .line_height(px(SETTINGS_META_LINE_HEIGHT))
-                                                .text_color(p::muted())
-                                                .child(entry.path.clone()),
-                                        ),
-                                )
-                                .when_some(entry.modified_at.as_deref(), |row, modified| row.child(div().text_size(px(SETTINGS_META_SIZE)).text_color(p::muted()).child(crate::settings_policy::worktree_modified_time(modified))))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .when_some(entry.project.clone(), |meta, project| {
-                                            meta.child(
-                                                div()
-                                                    .text_size(px(SETTINGS_META_SIZE))
-                                                    .text_color(p::muted())
-                                                    .child(project),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .text_size(px(SETTINGS_META_SIZE))
-                                                .text_color(activity_color)
-                                                .child(activity_label),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(px(SETTINGS_DESCRIPTION_SIZE))
-                                        .text_color(p::muted())
-                                        .child(size),
-                                )
-                                .child(
-                                    self.laid_out_for(vec![format!("settings.worktree.delete:{}", entry.path)], div()
-                                        .id(("worktree-delete", index))
-                                        .h(px(26.0))
-                                        .px(px(8.0))
-                                        .flex()
-                                        .items_center()
-                                        .rounded(px(5.0))
-                                        .border_1()
-                                        .border_color(p::card_border())
-                                        .text_size(px(SETTINGS_CONTROL_TEXT_SIZE))
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(p::error_text())
-                                        .when(cleaning, |button| button.opacity(0.45))
-                                        .when(!cleaning, |button| {
-                                            button.on_click(cx.surface_listener(
-                                                move |shell, event: &ClickEvent, _window, cx| {
-                                                    if event.standard_click() {
-                                                        shell.confirm_worktree_cleanup(
-                                                            vec![delete_path.clone()],
-                                                            cx,
-                                                        );
-                                                        cx.stop_propagation();
-                                                    }
-                                                },
-                                            ))
-                                        })
-                                        .child(self.text(T::DeleteButton))),
-                                ))
-                        }))
+                        .child(self.worktree_list(visible, cleaning, cx))
+
                     })
                     .into_any_element()
             }

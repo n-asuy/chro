@@ -52,7 +52,12 @@ impl Changes {
                 #[cfg(target_os = "macos")]
                 let event = format!("vnode flags: {}", self.native.next().await);
                 #[cfg(not(target_os = "macos"))]
-                let event = format!("{:?}", self.events.recv().await.expect("watcher closed").expect("filesystem event"));
+                // Windows can defer append notifications until the writer closes.
+                // Recheck state on silence without counting a tick as an event.
+                let event = match tokio::time::timeout(Duration::from_millis(25), self.events.recv()).await {
+                    Ok(event) => format!("{:?}", event.expect("watcher closed").expect("filesystem event")),
+                    Err(_) => continue,
+                };
                 last_event = Some(event);
                 notifications += 1;
             }
@@ -236,4 +241,18 @@ async fn changes_observe_each_append_to_an_open_file() {
             .await;
         file = writer.await.unwrap();
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+#[tokio::test]
+async fn changes_recheck_state_without_a_notification() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut changes = Changes::new(directory.path());
+    let mut first = true;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        changes.until(|| (!std::mem::take(&mut first)).then_some(())),
+    )
+    .await
+    .expect("silent watcher prevented a second read");
 }

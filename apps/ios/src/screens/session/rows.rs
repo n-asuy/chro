@@ -325,7 +325,11 @@ pub fn prompt_card(
                     })),
             )
         });
+    let t = super::motion::progress(&screen.arrivals.prompt, &entry.id, 220, window);
     div()
+        .relative()
+        .top(px(28. * (1. - t)))
+        .opacity(0.45 + 0.55 * t)
         .w_full()
         .px(px(GUTTER))
         .pt(px(8.))
@@ -730,10 +734,12 @@ pub fn entry_row(
     row: usize,
     entry: &Entry,
     actions: Option<MessageActions>,
-    _: &mut Window,
+    window: &mut Window,
     cx: &mut Context<SessionScreen>,
 ) -> AnyElement {
+    let t = super::motion::progress(&screen.arrivals.reply, &entry.id, 240, window);
     div()
+        .opacity(0.28 + 0.72 * t)
         .w_full()
         .px(px(GUTTER))
         .pb(px(8.))

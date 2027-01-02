@@ -540,10 +540,12 @@ fn the_screen_shows_a_running_turn_sends_follow_ups_and_answers_questions(cx: &m
         &format!("POST {queue}"),
         json!({"status": 200, "body": {"queued": true, "position": 1}}),
     );
+    crate::bridge::haptics::take_counts();
     screen.update_in(cx, |screen, window, cx| {
         type_draft(screen, "Also the docs", cx);
         screen.submit(window, cx);
     });
+    assert_eq!(crate::bridge::haptics::take_counts(), [1, 0, 0, 0, 0, 0]);
     screen.read_with(cx, |screen, cx| {
         assert!(draft(screen, cx).is_empty());
         assert!(
@@ -575,7 +577,9 @@ fn the_screen_shows_a_running_turn_sends_follow_ups_and_answers_questions(cx: &m
         "POST /v1/approvals/a1/respond",
         envelope(json!({"status": "approved"})),
     );
+    crate::bridge::haptics::take_counts();
     screen.update(cx, |screen, cx| approvals::pick_for_tests(screen, 1, cx));
+    assert_eq!(crate::bridge::haptics::take_counts(), [0, 0, 0, 1, 0, 0]);
     wait_for(cx, &screen, "the answer", |_| {
         !desk.requests("POST", "/v1/approvals/a1/respond").is_empty()
     });
@@ -589,13 +593,28 @@ fn the_screen_shows_a_running_turn_sends_follow_ups_and_answers_questions(cx: &m
         &format!("POST /v1/sessions/{SESSION_ID}/cancel"),
         envelope(session_view("idle")),
     );
+    crate::bridge::haptics::take_counts();
     screen.update(cx, |screen, cx| screen.stop(cx));
+    assert_eq!(crate::bridge::haptics::take_counts(), [0, 1, 0, 0, 0, 0]);
     wait_for(cx, &screen, "the stop", |s| !s.is_stopping);
     assert_eq!(
         desk.requests("POST", &format!("/v1/sessions/{SESSION_ID}/cancel"))
             .len(),
         1
     );
+    desk.client.link().stop();
+}
+
+#[gpui::test]
+fn automatic_tail_following_and_empty_submissions_are_silent(cx: &mut TestAppContext) {
+    let desk = Desk::new();
+    let (screen, cx) = open_screen(cx, &desk);
+    crate::bridge::haptics::take_counts();
+    screen.update_in(cx, |screen, window, cx| {
+        screen.follow_tail(cx);
+        screen.submit(window, cx);
+    });
+    assert_eq!(crate::bridge::haptics::take_counts(), [0; 6]);
     desk.client.link().stop();
 }
 
@@ -1450,6 +1469,7 @@ fn reopening_a_session_after_sending_or_while_running_keeps_live_progress_and_fo
     );
     let reopened = host.update_in(cx, |h, window, cx| h.open(window, cx));
     reopened.read_with(cx, |s, _| {
+        assert!(s.arrivals.prompt.is_none());
         assert!(
             s.pending.is_some(),
             "pending follow-up survives screen transition"
@@ -1630,6 +1650,22 @@ fn pinned_prompt_renders_over_tall_replies_and_message_nav_jumps_to_unloaded_ear
             "the prompt itself shows"
         );
     });
+
+    let arrow = cx.debug_bounds("jump-to-latest").expect("return to latest");
+    crate::bridge::haptics::take_counts();
+    cx.simulate_click(arrow.center(), gpui::Modifiers::none());
+    assert_eq!(crate::bridge::haptics::take_counts(), [0, 0, 0, 1, 0, 0]);
+    cx.run_until_parked();
+    screen.read_with(cx, |s, _| {
+        assert!(s.list.is_following_tail());
+        let foot = s.rows.len() - 1;
+        assert_eq!(s.rows[foot], Row::Foot);
+        let bounds = s.list.bounds_for_item(foot).unwrap();
+        assert!(bounds.bottom() <= s.list.viewport_bounds().bottom());
+        assert!(bounds.top() >= s.list.viewport_bounds().top());
+    });
+    screen.update(cx, |s, cx| s.jump_to("r5:synthetic-user-s5", cx));
+    cx.run_until_parked();
 
     // The rail of past prompts is there only while the reader scrolls.
     screen.read_with(cx, |s, _| assert!(s.rail_shown.is_none()));
@@ -1952,4 +1988,133 @@ fn a_held_result_requires_mac_review_before_the_draft_can_leave(cx: &mut TestApp
     let sent = desk.requests("POST", &messages);
     assert_eq!(sent[0].params["body"]["prompt"], "Next turn");
     assert!(sent[0].params["body"].get("execution_location").is_none());
+}
+
+#[gpui::test]
+fn sent_prompt_keeps_one_glide_and_streaming_preserves_the_reader(cx: &mut TestAppContext) {
+    let desk = Desk::new();
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}"),
+        envelope(session_view("idle")),
+    );
+    let (screen, cx) = open_screen(cx, &desk);
+    wait_for(cx, &screen, "connected session", |s| {
+        s.streamed.facts.is_some()
+    });
+    screen.update_in(cx, |s, window, cx| {
+        assert!(!s.is_offline(cx));
+        let mut value = SessionConversation::new(SESSION_ID);
+        value.is_loaded = true;
+        value.history = History::Loaded;
+        value.facts = running(false);
+        value
+            .entries
+            .push(entry("old", "r1", EntryKind::User("Same".into())));
+        s.receive(value.clone(), cx);
+        assert!(s.arrivals.prompt.is_none());
+        type_draft(s, "Same", cx);
+        s.submit(window, cx);
+        assert!(draft(s, cx).is_empty());
+        let (id, start) = s.arrivals.prompt.clone().unwrap();
+        assert_eq!(id, format!("{SESSION_ID}:pending-prompt"));
+        value.facts = running(true);
+        value
+            .entries
+            .push(entry("new", "r2", EntryKind::User("Same".into())));
+        s.receive(value.clone(), cx);
+        assert_eq!(s.arrivals.prompt, Some(("new".into(), start)));
+        s.jump_to("old", cx);
+        let top = s.list.logical_scroll_top();
+        value
+            .entries
+            .push(entry("reply", "r2", EntryKind::Assistant("A".into())));
+        s.receive(value.clone(), cx);
+        let arrival = s.arrivals.reply.clone().unwrap();
+        value.entries.last_mut().unwrap().kind = EntryKind::Assistant("AB".into());
+        s.receive(value, cx);
+        assert_eq!(s.arrivals.reply, Some(arrival));
+        assert_eq!(s.list.logical_scroll_top(), top);
+        assert!(!s.list.is_following_tail());
+        assert!(matches!(s.rows.last(), Some(Row::Foot)));
+        s.follow_tail(cx);
+        assert!(s.list.is_following_tail());
+        assert_eq!(s.list.logical_scroll_top().item_ix, s.rows.len());
+    });
+    desk.client.link().stop();
+}
+
+#[gpui::test]
+fn frame_wait_delivers_latest_text_and_yields_to_approval_and_completion(cx: &mut TestAppContext) {
+    use futures::FutureExt;
+    let executor = cx.executor();
+    let mut value = SessionConversation::new(SESSION_ID);
+    value.is_loaded = true;
+    value.facts = running(true);
+    value
+        .entries
+        .push(entry("reply", "r", EntryKind::Assistant("A".into())));
+    let (tx, mut rx) = tokio::sync::watch::channel(value.clone());
+    tx.send(value.clone()).unwrap();
+    let first = motion::next_snapshot(&mut rx, None, &executor)
+        .now_or_never()
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.entries, value.entries);
+    for change in 0..3 {
+        let last = Some(("reply".into(), Instant::now()));
+        tx.send(value.clone()).unwrap();
+        let mut next = Box::pin(motion::next_snapshot(&mut rx, last, &executor));
+        assert!(next.as_mut().now_or_never().is_none());
+        value.entries[0].kind = EntryKind::Assistant(format!("AB{change}"));
+        tx.send(value.clone()).unwrap();
+        assert!(next.as_mut().now_or_never().is_none());
+        match change {
+            0 => {
+                cx.run_until_parked();
+                executor.advance_clock(Duration::from_millis(17));
+                cx.run_until_parked();
+            }
+            1 => {
+                value.pending_approval = Some(PendingApproval::Question {
+                    approval_id: "q".into(),
+                    questions: vec![],
+                })
+            }
+            _ => value.facts = running(false),
+        }
+        if change != 0 {
+            tx.send(value.clone()).unwrap();
+        }
+        let result = next.now_or_never().unwrap().unwrap();
+        assert_eq!(result.entries, value.entries);
+        assert_eq!(result.is_running(), value.is_running());
+        assert_eq!(
+            result.pending_approval.is_some(),
+            value.pending_approval.is_some()
+        );
+        value.pending_approval = None;
+    }
+}
+
+#[gpui::test]
+fn composer_grows_above_its_bottom_edge(cx: &mut TestAppContext) {
+    let desk = Desk::new();
+    desk.route(
+        &format!("GET /v1/sessions/{SESSION_ID}"),
+        envelope(session_view("idle")),
+    );
+    let (screen, cx) = open_screen(cx, &desk);
+    wait_for(cx, &screen, "idle facts", |s| s.streamed.facts.is_some());
+    let mut measure = |text: &str| {
+        screen.update(cx, |s, cx| type_draft(s, text, cx));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds("prompt-composer").unwrap()
+    };
+    let single = measure("One");
+    let multiple = measure("One\nTwo\nThree");
+    assert!(multiple.top() < single.top());
+    assert_eq!(multiple.bottom(), single.bottom());
+    assert_eq!(measure(""), single);
+    desk.client.link().stop();
 }

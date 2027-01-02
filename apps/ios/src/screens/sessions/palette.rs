@@ -8,7 +8,7 @@ use super::store::{self, Workspace};
 use crate::services::files::{file_name, parent, search_input, FileSearchResults, FileSearchSort};
 use crate::services::projects::ProjectSummary;
 use crate::services::sessions::{search_pattern, SessionSummary};
-use crate::shell::tabs::covered_bottom;
+use crate::shell::tabs::covered_bottom_for_window;
 use crate::shell::{FileLocation, PanelRoute, Route};
 use crate::theme::{TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::{self, MenuChoice, NATURAL_LINE_HEIGHT};
@@ -911,7 +911,7 @@ impl Render for SearchScreen {
                             window.blur(cx)
                         }
                     })
-                    .mb(covered_bottom(&window.insets()) + px(4.))
+                    .mb(covered_bottom_for_window(window) + px(4.))
                     .child(menu::menu(rows)),
             )
     }

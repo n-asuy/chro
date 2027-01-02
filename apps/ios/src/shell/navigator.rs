@@ -9,7 +9,7 @@
 //! keyboard. The screen under the top one is clipped to what the top one
 //! leaves uncovered, which takes its UIKit views (drawn above everything
 //! GPUI draws) out of the way of the screen sliding over them.
-use super::motion::Motion;
+use super::motion::{Motion, Samples};
 use super::route::Route;
 use crate::theme::ThemeExt;
 use gpui::{
@@ -45,7 +45,7 @@ struct Page {
 enum Transition {
     Pushing(Motion),
     Popping { page: Page, motion: Motion },
-    Dragging { progress: f32 },
+    Dragging { progress: f32, samples: Samples },
     Settling(Motion),
 }
 
@@ -113,14 +113,16 @@ impl Navigator {
     }
 
     pub fn pop(&mut self, cx: &mut Context<Self>) {
-        self.pop_from(1., cx);
+        self.pop_from(1., 0., cx);
     }
 
-    fn pop_from(&mut self, visible: f32, cx: &mut Context<Self>) {
+    fn pop_from(&mut self, visible: f32, speed: f32, cx: &mut Context<Self>) {
         if let Some(page) = self.pages.pop() {
             self.transition = Some(Transition::Popping {
                 page,
-                motion: Motion::new(visible, 0., Instant::now()).scaled(self.motion_scale),
+                motion: Motion::new(visible, 0., Instant::now())
+                    .with_speed(speed)
+                    .scaled(self.motion_scale),
             });
             cx.notify();
         }
@@ -168,16 +170,29 @@ impl Navigator {
         if self.pages.is_empty() {
             return;
         }
+        let now = Instant::now();
+        let progress = event.progress.clamp(0., 1.);
+        let mut samples = match self.transition.take() {
+            Some(Transition::Dragging { samples, .. })
+                if !matches!(event.phase, BackGesturePhase::Started) =>
+            {
+                samples
+            }
+            _ => Samples::default(),
+        };
+        let speed = -samples.record(now, progress);
         match event.phase {
             BackGesturePhase::Started | BackGesturePhase::Progressed => {
-                self.transition = Some(Transition::Dragging {
-                    progress: event.progress.clamp(0., 1.),
-                });
+                self.transition = Some(Transition::Dragging { progress, samples });
             }
-            BackGesturePhase::Committed => self.pop_from(1. - event.progress.clamp(0., 1.), cx),
+            BackGesturePhase::Committed => {
+                crate::bridge::haptics::light_impact();
+                self.pop_from(1. - progress, speed, cx);
+            }
             BackGesturePhase::Cancelled => {
                 self.transition = Some(Transition::Settling(
-                    Motion::new(1. - event.progress.clamp(0., 1.), 1., Instant::now())
+                    Motion::new(1. - progress, 1., now)
+                        .with_speed(speed)
                         .scaled(self.motion_scale),
                 ));
             }
@@ -195,13 +210,13 @@ impl Navigator {
             Some(Transition::Popping { motion, .. }) => {
                 (motion.value(now), motion.is_finished(now))
             }
-            Some(Transition::Dragging { progress }) => (1. - progress, false),
+            Some(Transition::Dragging { progress, .. }) => (1. - progress, false),
         };
         if finished {
             self.transition = None;
             return (1., false);
         }
-        (visible, true)
+        (visible.clamp(0., 1.), true)
     }
 }
 
@@ -213,7 +228,7 @@ impl Render for Navigator {
             window.request_animation_frame();
         }
         let bg = cx.palette().bg;
-        let bottom = window.insets().effective().bottom;
+        let bottom = crate::bridge::keyboard::effective_bottom(window);
         // The screen on top (the leaving one while popping) and the one under
         // it, each with whether it is a pushed screen.
         let page = |page: &Page| (page.view.clone(), true);

@@ -1017,3 +1017,125 @@ async fn an_active_run_whose_log_opens_before_its_executor_starts_stays_live_and
     );
     world.client.link().stop();
 }
+
+#[tokio::test(start_paused = true)]
+async fn warm_open_and_reopen_share_the_loaded_body_across_services() {
+    let world = World::new().await;
+    world.service.warm(&[SESSION_ID.to_owned()]);
+    world
+        .runs(json!({"r1": run("r1", "completed", "2026-12-04T10:00:00Z")}))
+        .await;
+    world
+        .sessions(json!({"s1": {"id": "s1", "task_run_id": "r1", "prompt": "Fix it"}}))
+        .await;
+    world.log("r1", entries(vec![assistant("Done.")])).await;
+    world.log("r1", json!({"finished": true})).await;
+    let mut receiver = world.service.pool.state.lock().unwrap().entries[0]
+        .feed
+        .receiver();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        receiver.wait_for(|c| c.history == History::Loaded),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let screen = ConversationService::new(world.client.clone());
+    for _ in 0..2 {
+        let now = Instant::now();
+        let feed = screen.open(SESSION_ID);
+        let snapshot = feed.current();
+        assert_eq!(Instant::now(), now);
+        assert!(snapshot.is_loaded);
+        assert_eq!(kinds(&snapshot), ["user:Fix it", "assistant:Done."]);
+        assert!(receiver.same_channel(&feed.receiver()));
+    }
+    world.client.link().stop();
+}
+
+async fn subscribed_world() -> World {
+    let world = World::new().await;
+    world.service.warm(&[SESSION_ID.to_owned()]);
+    world.subscription(RUNS_STREAM, window_params()).await;
+    world.subscription(SESSIONS_STREAM, window_params()).await;
+    world
+        .subscription(QUEUE_STREAM, json!({"task_id": SESSION_ID}))
+        .await;
+    world
+}
+
+async fn assert_unsubscribed(world: &World) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while world.desk.received("subscribe.unsubscribe").len() < 3 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn warm_limit_evicts_the_least_recently_opened_feed_and_stops_streams() {
+    let world = subscribed_world().await;
+    for i in 1..WARM_LIMIT {
+        world.service.open(&i.to_string());
+    }
+    world.service.open("1");
+    world.service.open("new");
+    {
+        let state = world.service.pool.state.lock().unwrap();
+        assert_eq!(state.entries.len(), WARM_LIMIT);
+        assert_eq!(state.entries[0].feed.shared.session_id, "2");
+        assert!(!state
+            .entries
+            .iter()
+            .any(|e| e.feed.shared.session_id == SESSION_ID));
+    }
+    assert_unsubscribed(&world).await;
+    world.client.link().stop();
+}
+
+#[tokio::test(start_paused = true)]
+async fn eviction_releases_warm_streams_immediately_and_cancels_pending_work() {
+    let world = subscribed_world().await;
+    world
+        .service
+        .warm(&[SESSION_ID.to_owned(), SOURCE_ID.to_owned()]);
+    world.service.evict(SOURCE_ID);
+    world.service.evict(SESSION_ID);
+    assert!(world.service.pool.state.lock().unwrap().entries.is_empty());
+    assert_unsubscribed(&world).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(world.desk.received("subscribe").len(), 3);
+    world.client.link().stop();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_pool_expires_without_another_list_update() {
+    let world = subscribed_world().await;
+    tokio::time::sleep(WARM_TTL + Duration::from_secs(1)).await;
+    assert!(world.service.pool.state.lock().unwrap().entries.is_empty());
+    world.client.link().stop();
+}
+
+#[tokio::test(start_paused = true)]
+async fn feeds_are_isolated_by_link_and_clear_leaves_an_open_screen_alive() {
+    let world = subscribed_world().await;
+    let second = World::new().await;
+    let feed = world.service.open(SESSION_ID);
+    let other = second.service.open(SESSION_ID);
+    assert!(!feed.receiver.same_channel(&other.receiver));
+    tokio::time::sleep(WARM_TTL - Duration::from_secs(1)).await;
+    let receiver = feed.receiver();
+    drop(feed);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let reopened = world.service.open(SESSION_ID);
+    assert!(receiver.same_channel(&reopened.receiver));
+    world.service.clear_warm();
+    assert!(world.service.pool.state.lock().unwrap().entries.is_empty());
+    assert!(receiver.has_changed().is_ok());
+    let fresh = world.service.open(SESSION_ID);
+    assert!(!receiver.same_channel(&fresh.receiver));
+    world.client.link().stop();
+    second.client.link().stop();
+}

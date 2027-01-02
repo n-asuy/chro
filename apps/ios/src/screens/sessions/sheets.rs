@@ -535,6 +535,7 @@ impl ArchiveSheet {
         else {
             return;
         };
+        crate::bridge::haptics::soft_impact();
         cx.spawn(async move |this, cx| {
             if !task.await {
                 return;
@@ -874,6 +875,7 @@ pub struct SessionRowMenu {
 
 impl SessionRowMenu {
     pub fn view(workspace: WeakEntity<Workspace>, session_id: String, cx: &mut App) -> AnyView {
+        crate::bridge::haptics::medium_impact();
         cx.new(|cx| {
             if let Some(entity) = workspace.upgrade() {
                 cx.observe(&entity, |_, _, cx| cx.notify()).detach();
@@ -1797,7 +1799,9 @@ pub(super) mod tests {
 
         input.update(cx, |input, cx| input.set_content("", cx));
         until(cx, "the search cleared", |cx| listed(&sheet, cx).len() == 2);
+        crate::bridge::haptics::take_counts();
         sheet.update(cx, |sheet, cx| sheet.restore("old-chat".into(), cx));
+        assert_eq!(crate::bridge::haptics::take_counts(), [0, 0, 1, 0, 0, 0]);
         until(cx, "the restored chat left the archive", |cx| {
             listed(&sheet, cx) == ["chat"]
         });

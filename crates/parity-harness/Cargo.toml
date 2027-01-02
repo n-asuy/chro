@@ -24,3 +24,6 @@ quote = "1"
 syn = { version = "2", features = ["full", "visit"] }
 sysinfo = "0.31"
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+rusqlite = { version = "0.32.1", features = ["bundled"] }

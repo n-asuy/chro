@@ -398,6 +398,8 @@ pub struct SessionScreen {
     /// What the streams say; `shown()` is what the screen shows.
     streamed: Rc<SessionConversation>,
     pending: Option<PendingFollowUp>,
+    arrivals: motion::Arrivals,
+    reader_moved: bool,
     /// The related sessions as they stand now.
     relatives: Vec<Relative>,
     /// Those of them the session list holds.
@@ -576,8 +578,12 @@ impl SessionScreen {
         }
         let mut receiver = feed.receiver();
         let watch = cx.spawn_in(window, async move |this, cx| {
-            while receiver.changed().await.is_ok() {
-                let value = receiver.borrow_and_update().clone();
+            let mut last = None;
+            while let Some(value) =
+                motion::next_snapshot(&mut receiver, last, cx.background_executor()).await
+            {
+                last =
+                    motion::streaming(&value).map(|id| (id.to_owned(), std::time::Instant::now()));
                 if this
                     .update_in(cx, |this, _, cx| this.receive(value, cx))
                     .is_err()
@@ -634,6 +640,8 @@ impl SessionScreen {
             feed: Some(feed),
             streamed,
             pending,
+            arrivals: Default::default(),
+            reader_moved: false,
             relatives: Vec::new(),
             held_relatives: HashSet::new(),
             rows: Vec::new(),
@@ -839,7 +847,7 @@ impl SessionScreen {
         }
         let shown = self.effective_shown(cx);
         let is_running = shown.is_running() || self.pending.is_some();
-        if !self.was_running && is_running {
+        if !self.was_running && is_running && !self.reader_moved {
             self.restore = None;
             self.list.set_follow_mode(FollowMode::Tail);
             self.list.scroll_to_end();
@@ -860,6 +868,16 @@ impl SessionScreen {
             .as_ref()
             .is_some_and(|p| p.is_answered_by(&incoming))
         {
+            if let Some((key, _)) = &mut self.arrivals.prompt {
+                if let Some(prompt) = incoming
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.kind.user_content().is_some())
+                {
+                    key.clone_from(&prompt.id);
+                }
+            }
             self.pending = None;
         }
         match &incoming.pending_approval {
@@ -882,7 +900,7 @@ impl SessionScreen {
         self.streamed = Rc::new(incoming);
         let shown = self.effective_shown(cx);
         let is_running = shown.is_running() || self.pending.is_some();
-        if !self.was_running && is_running {
+        if !self.was_running && is_running && !self.reader_moved {
             self.restore = None;
             self.list.set_follow_mode(FollowMode::Tail);
             self.list.scroll_to_end();
@@ -1062,6 +1080,7 @@ impl SessionScreen {
         let shown = self.effective_shown(cx);
         self.relatives = self.read_relatives(cx);
         let (rows, prompts) = build_rows(&shown, &self.relatives);
+        self.arrivals.observe(&self.rows, &rows, &shown);
         let was_following = self.list.is_following_tail();
         let top = self.list.logical_scroll_top();
         let anchor_after_loader =
@@ -1195,6 +1214,7 @@ impl SessionScreen {
             cx,
         );
         let draft = self.composer.update(cx, |model, cx| model.take_draft(cx));
+        crate::bridge::haptics::light_impact();
         self.dispatch(message, Some(draft), cx);
     }
 
@@ -1210,14 +1230,16 @@ impl SessionScreen {
         };
         self.is_submitting = true;
         if delivery == Delivery::Send {
+            self.arrivals.prompt = Some((
+                format!("{}:pending-prompt", self.streamed.session_id),
+                std::time::Instant::now(),
+            ));
             self.pending = Some(PendingFollowUp::new(message.preview(), &self.streamed));
             self.was_running = true;
         }
         // A send follows the end again: its prompt is the next content.
-        self.restore = None;
-        self.list.set_follow_mode(FollowMode::Tail);
-        self.list.scroll_to_end();
         self.sync_rows(cx);
+        self.follow_tail(cx);
         let (composer, project) = {
             let model = self.composer.read(cx);
             (model.services().composer.clone(), model.project_id.clone())
@@ -1243,6 +1265,7 @@ impl SessionScreen {
                     screen.update(cx, |this, cx| {
                         this.is_submitting = false;
                         if let Err(error) = result {
+                            this.arrivals.prompt = None;
                             this.pending = None;
                             if let Some(draft) = draft {
                                 this.composer
@@ -1305,6 +1328,7 @@ impl SessionScreen {
             return;
         }
         self.is_stopping = true;
+        crate::bridge::haptics::medium_impact();
         let stop = self.service.stop(&self.session_id);
         let task = cx.spawn(async move |this, cx| {
             let result = stop.await;
@@ -1329,6 +1353,7 @@ impl SessionScreen {
             return;
         }
         self.is_responding = true;
+        crate::bridge::haptics::selection();
         let call = self.service.respond(&approval_id, &response);
         let task = cx.spawn(async move |this, cx| {
             let result = call.await;
@@ -1417,6 +1442,7 @@ impl SessionScreen {
     /// top, so the row lands below it, at a negative offset, until
     /// `settle_landing` can say which earlier row is there.
     fn land_on(&mut self, row: usize) {
+        self.reader_moved = true;
         self.list.pause_following_tail();
         self.list.scroll_to(ListOffset {
             item_ix: row,
@@ -1477,6 +1503,7 @@ impl SessionScreen {
 
     /// The list was scrolled: the rail shows, and leaves once it rests.
     fn show_rail(&mut self, cx: &mut Context<Self>) {
+        self.reader_moved = true;
         self.rail_shown = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(RAIL_LINGER).await;
             this.update(cx, |this, cx| {
@@ -1512,11 +1539,21 @@ impl SessionScreen {
     }
 
     /// Re-engages tail-following and scrolls straight to the end of the conversation.
+    fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        crate::bridge::haptics::selection();
+        self.follow_tail(cx);
+    }
+
     pub(super) fn follow_tail(&mut self, cx: &mut Context<Self>) {
         self.restore = None;
         self.pending_jump_run = None;
+        self.reader_moved = false;
+        // Cancel any ongoing scroll animation before pinning the end after Foot.
+        self.list.scroll_to(ListOffset {
+            item_ix: self.rows.len(),
+            offset_in_item: px(0.),
+        });
         self.list.set_follow_mode(FollowMode::Tail);
-        self.list.scroll_to_end();
         cx.notify();
     }
 }
@@ -1773,6 +1810,7 @@ impl SessionScreen {
         let control = match live_label {
             Some(label) => glass(div(), cx)
                 .id("jump-to-latest")
+                .debug_selector(|| "jump-to-latest".into())
                 .min_h(px(36.))
                 .max_w(px(280.))
                 .px(px(12.))
@@ -1782,7 +1820,7 @@ impl SessionScreen {
                 .items_center()
                 .gap(px(7.))
                 .active(|s| s.opacity(0.6))
-                .on_click(cx.listener(|this, _, _, cx| this.follow_tail(cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx)))
                 .child(fluid_ui::spinner::spinner(p.primary, 13.))
                 .child(
                     div()
@@ -1798,25 +1836,36 @@ impl SessionScreen {
                 .into_any_element(),
             None => glass(div(), cx)
                 .id("jump-to-latest")
+                .debug_selector(|| "jump-to-latest".into())
                 .size(px(36.))
                 .rounded(px(18.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .active(|s| s.opacity(0.6))
-                .on_click(cx.listener(|this, _, _, cx| this.follow_tail(cx)))
+                .on_click(cx.listener(|this, _, _, cx| this.jump_to_latest(cx)))
                 .child(icon("arrow-down", 15., p.t200))
                 .into_any_element(),
         };
+        use gpui::AnimationExt;
+        let bottom = (self.covered_bottom - px(FADE)).max(px(0.)) + px(10.);
         Some(
             div()
                 .absolute()
-                .bottom((self.covered_bottom - px(FADE)).max(px(0.)) + px(10.))
                 .left_0()
                 .right_0()
                 .flex()
                 .justify_center()
                 .child(control)
+                .with_animation(
+                    "latest-arrival",
+                    gpui::Animation::new(Duration::from_millis(150)),
+                    move |pill, t| {
+                        let remaining = (1. - t).powi(3);
+                        pill.opacity(1. - remaining)
+                            .bottom(bottom - px(6. * remaining))
+                    },
+                )
                 .into_any_element(),
         )
     }

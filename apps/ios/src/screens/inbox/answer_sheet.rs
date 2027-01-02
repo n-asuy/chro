@@ -171,9 +171,9 @@ impl QuestionHost for AnswerSheet {
 
 /// The content's height in a sheet that covers most of the screen and leaves
 /// the Inbox in reach above it, whether or not the keyboard is up.
-fn content_height(window: &Window) -> Pixels {
+fn content_height(window: &mut Window) -> Pixels {
     const GRABBER: f32 = 13.;
-    let keyboard = window.insets().ime.bottom;
+    let keyboard = crate::bridge::keyboard::live_ime_bottom(window);
     // The sheet's own padding under its content.
     let below = if keyboard > px(0.) {
         (keyboard + px(12.)).max(px(30.))

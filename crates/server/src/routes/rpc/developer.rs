@@ -19,6 +19,8 @@ use server_contract::{
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::task::spawn_blocking;
 
@@ -102,12 +104,12 @@ async fn get_worktree_info(
 pub(crate) async fn worktree_entries(state: &AppState) -> Result<WorktreeInfoResponse, ApiError> {
     let worktree_manager = state.runtime().worktree();
     let base_dir = worktree_manager.base_dir().to_path_buf();
-    let owners = fetch_worktree_owners(state.pool()).await?;
+    let (base, owners) = fetch_worktree_owners(state.pool(), base_dir.clone()).await?;
 
     let entries = spawn_blocking(move || {
         let mut entries: Vec<WorktreeEntryInfo> = list_worktree_dirs(&base_dir)
             .into_iter()
-            .map(|dir| describe_worktree(dir, &owners))
+            .map(|dir| describe_worktree(dir, &owners, &base))
             .collect();
         entries.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
         entries
@@ -131,18 +133,86 @@ async fn get_worktree_sizes(
     Ok(Json(worktree_sizes(&state).await?))
 }
 
-/// The on-disk size of every worktree directory: a recursive walk of each.
+struct CachedSize {
+    modified: SystemTime,
+    git_modified: Option<SystemTime>,
+    measured: Instant,
+    bytes: u64,
+}
+
+type SizeSlot = Arc<Mutex<Option<CachedSize>>>;
+static SIZES: LazyLock<Mutex<HashMap<PathBuf, SizeSlot>>> = LazyLock::new(Mutex::default);
+// Coalesce overlapping requests and bound disk concurrency across windows.
+static SCAN: Mutex<()> = Mutex::new(());
+
+fn directory_size(key: &Path, active: bool, modified: Option<SystemTime>) -> u64 {
+    let Some(modified) = modified else {
+        return worktree::disk_usage(key);
+    };
+    let slot = {
+        let mut sizes = SIZES.lock().unwrap();
+        if sizes.len() >= 8192 && !sizes.contains_key(key) {
+            sizes.retain(|_, slot| Arc::strong_count(slot) > 1);
+        }
+        sizes.entry(key.to_owned()).or_default().clone()
+    };
+    // Never hold the map lock across I/O. Removing the slot on deletion
+    // also detaches any concurrent measurement from future lookups.
+    let mut cached = slot.lock().unwrap();
+    let git_modified = key
+        .join(".git")
+        .symlink_metadata()
+        .and_then(|m| m.modified())
+        .ok();
+    if let Some(hit) = cached.as_ref() {
+        if hit.modified == modified
+            && hit.git_modified == git_modified
+            && (!active || hit.measured.elapsed() < Duration::from_secs(15))
+        {
+            return hit.bytes;
+        }
+    }
+    let bytes = worktree::disk_usage(key);
+    *cached = Some(CachedSize {
+        modified,
+        git_modified,
+        measured: Instant::now(),
+        bytes,
+    });
+    bytes
+}
+
 pub(crate) async fn worktree_sizes(state: &AppState) -> Result<WorktreeSizesResponse, ApiError> {
     let base_dir = state.runtime().worktree().base_dir().to_path_buf();
-
+    let (base, owners) = fetch_worktree_owners(state.pool(), base_dir.clone()).await?;
     let (sizes, total_size_bytes) = spawn_blocking(move || {
-        let mut sizes = HashMap::new();
-        let mut total = 0u64;
-        for dir in list_worktree_dirs(&base_dir) {
-            let size = worktree::disk_usage(&dir.path);
-            total += size;
-            sizes.insert(dir.path.to_string_lossy().into_owned(), size);
-        }
+        let _scan = SCAN.lock().unwrap();
+        let dirs = list_worktree_dirs(&base_dir);
+        let queue = Mutex::new(dirs.iter());
+        let sizes = Mutex::new(HashMap::with_capacity(dirs.len()));
+        std::thread::scope(|scope| {
+            for _ in 0..dirs.len().min(6) {
+                scope.spawn(|| loop {
+                    let Some(dir) = queue.lock().unwrap().next() else {
+                        break;
+                    };
+                    let key = base.key(&dir.path);
+                    let active = owners.get(&key).is_some_and(|owner| owner.active);
+                    // Preserve disk_usage's no-follow behavior for a linked checkout.
+                    let bytes = if dir.path.is_symlink() {
+                        worktree::disk_usage(&dir.path)
+                    } else {
+                        directory_size(&key, active, dir.modified_at)
+                    };
+                    sizes
+                        .lock()
+                        .unwrap()
+                        .insert(dir.path.to_string_lossy().into_owned(), bytes);
+                });
+            }
+        });
+        let sizes = sizes.into_inner().unwrap();
+        let total = sizes.values().sum();
         (sizes, total)
     })
     .await
@@ -183,10 +253,8 @@ pub(crate) async fn remove_worktrees(
     paths_to_delete: Vec<PathBuf>,
 ) -> Result<CleanupWorktreesResponse, ApiError> {
     let base = state.runtime().worktree().base_dir().to_path_buf();
-    let base_dir_normalized = spawn_blocking(move || normalize_path(&base))
-        .await
-        .map_err(|err| RuntimeError::Other(anyhow::anyhow!("path worker failed: {err}")))?;
-    let owners = fetch_worktree_owners(state.pool()).await?;
+    let (base, owners) = fetch_worktree_owners(state.pool(), base).await?;
+    let base_dir_normalized = base.canonical;
 
     let mut deleted_count = 0usize;
     let mut deleted_paths = Vec::new();
@@ -213,8 +281,8 @@ pub(crate) async fn remove_worktrees(
         };
 
         let size = spawn_blocking({
-            let path = path.clone();
-            move || worktree::disk_usage(&path)
+            let key = normalized_path.clone();
+            move || directory_size(&key, false, key.metadata().and_then(|m| m.modified()).ok())
         })
         .await
         .unwrap_or(0);
@@ -227,6 +295,7 @@ pub(crate) async fn remove_worktrees(
             .await;
 
         if cleanup_result.is_ok() {
+            SIZES.lock().unwrap().remove(&normalized_path);
             deleted_count += 1;
             deleted_paths.push(path.to_string_lossy().into_owned());
             freed_bytes += size;
@@ -249,7 +318,7 @@ pub(crate) async fn remove_worktrees(
 struct WorktreeDir {
     path: PathBuf,
     name: String,
-    modified_at: Option<String>,
+    modified_at: Option<SystemTime>,
 }
 
 /// Enumerate every worktree directory under `base_dir` (cheap; no recursion
@@ -271,19 +340,14 @@ fn list_worktree_dirs(base_dir: &Path) -> Vec<WorktreeDir> {
         };
         for entry in worktree_dir.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            let Ok(metadata) = path.metadata() else {
+                continue;
+            };
+            if !metadata.is_dir() {
                 continue;
             }
             let dir_name = entry.file_name().to_string_lossy().into_owned();
-            let modified_at = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .map(|t| {
-                    chrono::DateTime::<chrono::Utc>::from(t)
-                        .format("%Y-%m-%dT%H:%M:%SZ")
-                        .to_string()
-                });
+            let modified_at = metadata.modified().ok();
             dirs.push(WorktreeDir {
                 path,
                 name: format!("{}/{}", prefix_name, dir_name),
@@ -303,9 +367,51 @@ struct WorktreeOwner {
     active: bool,
 }
 
+struct WorktreeBase {
+    original: PathBuf,
+    canonical: PathBuf,
+}
+
+impl WorktreeBase {
+    fn new(original: PathBuf) -> Self {
+        Self {
+            canonical: normalize_path(&original),
+            original,
+        }
+    }
+
+    fn key(&self, path: &Path) -> PathBuf {
+        // Windows canonicalization also expands short names and resolves junctions.
+        if !cfg!(windows) {
+            if let Ok(relative) = path
+                .strip_prefix(&self.original)
+                .or_else(|_| path.strip_prefix(&self.canonical))
+            {
+                use std::path::Component::Normal;
+                let mut parts = relative.components();
+                if let (Some(Normal(prefix)), Some(Normal(_)), None) =
+                    (parts.next(), parts.next(), parts.next())
+                {
+                    if self
+                        .canonical
+                        .join(prefix)
+                        .symlink_metadata()
+                        .is_ok_and(|m| m.is_dir())
+                        && path.symlink_metadata().is_ok_and(|m| m.is_dir())
+                    {
+                        return self.canonical.join(relative);
+                    }
+                }
+            }
+        }
+        normalize_path(path)
+    }
+}
+
 async fn fetch_worktree_owners(
     pool: &sqlx::Pool<sqlx::Sqlite>,
-) -> Result<HashMap<PathBuf, WorktreeOwner>, ApiError> {
+    base: PathBuf,
+) -> Result<(WorktreeBase, HashMap<PathBuf, WorktreeOwner>), ApiError> {
     let rows = sqlx::query_as::<_, (String, String, String, String)>(
         r#"
         SELECT w.path, w.git_repo_path, pr.name,
@@ -321,11 +427,13 @@ async fn fetch_worktree_owners(
     .fetch_all(pool)
     .await?;
 
-    spawn_blocking(move || collect_worktree_owners(rows))
-        .await
-        .map_err(|err| {
-            RuntimeError::Other(anyhow::anyhow!("owner path worker failed: {err}")).into()
-        })
+    spawn_blocking(move || {
+        let base = WorktreeBase::new(base);
+        let owners = collect_worktree_owners(&base, rows);
+        (base, owners)
+    })
+    .await
+    .map_err(|err| RuntimeError::Other(anyhow::anyhow!("owner path worker failed: {err}")).into())
 }
 
 /// Fold the owner rows into one entry per directory.
@@ -334,11 +442,12 @@ async fn fetch_worktree_owners(
 /// a task that was handed off). It only counts as finished when every claim is
 /// finished, so a still-open task never gets its workspace offered for deletion.
 fn collect_worktree_owners(
+    base: &WorktreeBase,
     rows: Vec<(String, String, String, String)>,
 ) -> HashMap<PathBuf, WorktreeOwner> {
     let mut owners: HashMap<PathBuf, WorktreeOwner> = HashMap::new();
     for (worktree_path, git_repo_path, project, status) in rows {
-        let worktree_path = normalize_path(Path::new(&worktree_path));
+        let worktree_path = base.key(Path::new(&worktree_path));
         let active = status_is_active(&status);
         owners
             .entry(worktree_path)
@@ -361,12 +470,17 @@ fn status_is_active(status: &str) -> bool {
 fn describe_worktree(
     dir: WorktreeDir,
     owners: &HashMap<PathBuf, WorktreeOwner>,
+    base: &WorktreeBase,
 ) -> WorktreeEntryInfo {
-    let owner = owners.get(&normalize_path(&dir.path));
+    let owner = owners.get(&base.key(&dir.path));
     WorktreeEntryInfo {
         path: dir.path.to_string_lossy().into_owned(),
         name: dir.name,
-        modified_at: dir.modified_at,
+        modified_at: dir.modified_at.map(|t| {
+            chrono::DateTime::<chrono::Utc>::from(t)
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        }),
         project: owner.map(|owner| owner.project.clone()),
         activity: match owner {
             None => WorktreeActivity::Unknown,
@@ -383,6 +497,43 @@ fn normalize_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_edits_reuse_sizes_until_active_expiry_or_stamp_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = tmp.path();
+        std::fs::create_dir(key.join("nested")).unwrap();
+        let stamp = Some(SystemTime::now());
+        let before = directory_size(key, true, stamp);
+        std::fs::write(key.join("nested/file"), vec![1; 16384]).unwrap();
+        assert_eq!(directory_size(key, true, stamp), before);
+        let slot = SIZES.lock().unwrap()[key].clone();
+        slot.lock().unwrap().as_mut().unwrap().measured -= Duration::from_secs(16);
+        assert_eq!(directory_size(key, false, stamp), before);
+        let after = directory_size(key, true, stamp);
+        assert!(after > before);
+        std::fs::remove_file(key.join("nested/file")).unwrap();
+        assert_eq!(
+            directory_size(key, false, Some(SystemTime::UNIX_EPOCH)),
+            before
+        );
+        SIZES.lock().unwrap().remove(key);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aliases_and_symlink_prefixes_resolve_to_real_owners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("base/ch/task")).unwrap();
+        std::os::unix::fs::symlink(root.join("base"), root.join("alias")).unwrap();
+        std::os::unix::fs::symlink(root.join("base/ch"), root.join("base/link")).unwrap();
+        let base = WorktreeBase::new(root.join("alias"));
+        let expected = root.join("base/ch/task").canonicalize().unwrap();
+        for path in ["alias/ch/task", "alias/link/task", "base/ch/task"] {
+            assert_eq!(base.key(&root.join(path)), expected);
+        }
+    }
 
     fn row(path: &str, status: &str) -> (String, String, String, String) {
         (
@@ -403,43 +554,54 @@ mod tests {
 
     #[test]
     fn a_directory_claimed_only_by_closed_tasks_reads_as_finished() {
-        let owners = collect_worktree_owners(vec![
-            row("/wt/ch/abcd-task", "cancelled"),
-            row("/wt/ch/abcd-task", "completed"),
-        ]);
-        let entry = describe_worktree(dir("/wt/ch/abcd-task"), &owners);
+        let base = WorktreeBase::new("/wt".into());
+        let owners = collect_worktree_owners(
+            &base,
+            vec![
+                row("/wt/ch/abcd-task", "cancelled"),
+                row("/wt/ch/abcd-task", "completed"),
+            ],
+        );
+        let entry = describe_worktree(dir("/wt/ch/abcd-task"), &owners, &base);
         assert_eq!(entry.activity, WorktreeActivity::Finished);
         assert_eq!(entry.project.as_deref(), Some("chro-gpui"));
     }
 
     #[test]
     fn one_open_task_keeps_the_whole_directory_active() {
-        let owners = collect_worktree_owners(vec![
-            row("/wt/ch/abcd-task", "completed"),
-            row("/wt/ch/abcd-task", "in_progress"),
-        ]);
-        let entry = describe_worktree(dir("/wt/ch/abcd-task"), &owners);
+        let base = WorktreeBase::new("/wt".into());
+        let owners = collect_worktree_owners(
+            &base,
+            vec![
+                row("/wt/ch/abcd-task", "completed"),
+                row("/wt/ch/abcd-task", "in_progress"),
+            ],
+        );
+        let entry = describe_worktree(dir("/wt/ch/abcd-task"), &owners, &base);
         assert_eq!(entry.activity, WorktreeActivity::Active);
     }
 
     #[test]
     fn an_unrecognised_status_is_never_reported_as_finished() {
-        let owners = collect_worktree_owners(vec![row("/wt/ch/abcd-task", "paused")]);
-        let entry = describe_worktree(dir("/wt/ch/abcd-task"), &owners);
+        let base = WorktreeBase::new("/wt".into());
+        let owners = collect_worktree_owners(&base, vec![row("/wt/ch/abcd-task", "paused")]);
+        let entry = describe_worktree(dir("/wt/ch/abcd-task"), &owners, &base);
         assert_eq!(entry.activity, WorktreeActivity::Active);
     }
 
     #[test]
     fn a_directory_no_task_claims_stays_unknown() {
-        let owners = collect_worktree_owners(vec![row("/wt/ch/abcd-task", "completed")]);
-        let entry = describe_worktree(dir("/wt/ch/orphan"), &owners);
+        let base = WorktreeBase::new("/wt".into());
+        let owners = collect_worktree_owners(&base, vec![row("/wt/ch/abcd-task", "completed")]);
+        let entry = describe_worktree(dir("/wt/ch/orphan"), &owners, &base);
         assert_eq!(entry.activity, WorktreeActivity::Unknown);
         assert_eq!(entry.project, None);
     }
 
     #[test]
     fn cleanup_still_resolves_the_repository_that_owns_the_directory() {
-        let owners = collect_worktree_owners(vec![row("/wt/ch/abcd-task", "cancelled")]);
+        let base = WorktreeBase::new("/wt".into());
+        let owners = collect_worktree_owners(&base, vec![row("/wt/ch/abcd-task", "cancelled")]);
         assert_eq!(
             owners[&PathBuf::from("/wt/ch/abcd-task")].repo_path,
             PathBuf::from("/repo/chro-gpui")
@@ -451,6 +613,42 @@ mod tests {
 mod archived_worktree_tests {
     use super::*;
     use crate::test_support;
+
+    #[tokio::test]
+    async fn cleanup_reports_cached_size_and_evicts_the_deleted_checkout() {
+        let app = test_support::app().await;
+        let project = app.project("cached").await;
+        let task = app.task(&project, "finished").await;
+        let path = app
+            .state
+            .runtime()
+            .worktree()
+            .ensure_worktree(
+                &project.git_repo_path,
+                worktree::EnsureOptions::new(format!("ch/cached-{}", task.id))
+                    .with_owner(task.id)
+                    .create_branch(),
+            )
+            .await
+            .unwrap()
+            .path;
+        db::models::TaskRecord::update_status(
+            app.pool(),
+            task.id,
+            db::types::TaskStatus::Completed,
+        )
+        .await
+        .unwrap();
+        let key = path.canonicalize().unwrap();
+        let size = directory_size(&key, false, path.metadata().unwrap().modified().ok());
+        let result = remove_worktrees(&app.state, vec![path.clone()])
+            .await
+            .unwrap();
+        assert_eq!(result.deleted_count, 1);
+        assert_eq!(result.freed_bytes, size);
+        assert!(!path.exists());
+        assert!(!SIZES.lock().unwrap().contains_key(&key));
+    }
 
     #[tokio::test]
     async fn cleanup_refuses_unknown_and_active_worktrees() {

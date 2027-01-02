@@ -1,36 +1,40 @@
-//! A critically damped spring sampled per frame: screens slide and sheets
-//! rise and fall with it, and never overshoot their resting place.
-use std::time::{Duration, Instant};
+//! Closed-form damped springs, sampled in seconds.
+use std::collections::VecDeque;
+use std::time::Instant;
 
-/// The spring's response (iOS's default for sheets and navigation).
-const RESPONSE: f32 = 0.3;
-/// The residual below which the motion counts as finished (about 317 ms for
-/// `RESPONSE = 0.3`, avoiding ~124 ms of sub-1% tail redraws on both screens).
-const SETTLED: f32 = 0.01;
+/// A short trailing window filters noisy touch samples and forgets a held flick.
+#[derive(Default)]
+pub(super) struct Samples(VecDeque<(Instant, f32)>);
 
-/// How far a critically damped spring has travelled after `t` seconds, 0..=1.
-fn travelled(t: f32) -> f32 {
-    let omega = std::f32::consts::TAU / RESPONSE;
-    1. - (1. + omega * t) * (-omega * t).exp()
-}
-
-/// The time the spring takes to come within `SETTLED` of its target.
-fn settling() -> Duration {
-    let mut t = 0f32;
-    while 1. - travelled(t) > SETTLED {
-        t += 0.001;
+impl Samples {
+    pub(super) fn record(&mut self, now: Instant, position: f32) -> f32 {
+        self.0.push_back((now, position));
+        while let Some(&(time, start)) = self.0.front() {
+            let dt = now.duration_since(time).as_secs_f32();
+            if dt <= 0.1 {
+                // Coalesced events in one dispatch cannot establish a speed.
+                return if dt >= 0.004 {
+                    (position - start) / dt
+                } else {
+                    0.
+                };
+            }
+            self.0.pop_front();
+        }
+        0.
     }
-    Duration::from_secs_f32(t)
 }
 
-/// A value moving from `from` to `to` on the spring.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Motion {
     pub from: f32,
     pub to: f32,
     pub start: Instant,
-    /// Slows the motion down (`> 1`) for checks that capture frames.
     pub scale: f32,
+    velocity: f32,
+    response: f32,
+    damping: f32,
+    tolerance: f32,
 }
 
 impl Motion {
@@ -40,31 +44,95 @@ impl Motion {
             to,
             start,
             scale: 1.,
+            velocity: 0.,
+            response: 0.28,
+            damping: 1.,
+            tolerance: 0.005,
         }
     }
 
-    /// The same motion, `scale` times slower.
+    pub fn snappy(from: f32, to: f32, start: Instant) -> Self {
+        Self {
+            response: 0.21,
+            damping: 0.88,
+            tolerance: 0.001,
+            ..Self::new(from, to, start)
+        }
+    }
+
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn keyboard(from: f32, to: f32, start: Instant) -> Self {
+        Self {
+            response: 0.23,
+            damping: 1.05,
+            tolerance: 0.5,
+            ..Self::new(from, to, start)
+        }
+    }
+
+    /// Initial progress per second, positive toward the target.
+    pub fn with_velocity(self, velocity: f32) -> Self {
+        Self { velocity, ..self }
+    }
+
+    pub(super) fn with_speed(self, units_per_second: f32) -> Self {
+        if self.from == self.to {
+            self
+        } else {
+            self.with_velocity(units_per_second / (self.to - self.from))
+        }
+    }
+
     pub fn scaled(self, scale: f32) -> Self {
         Self { scale, ..self }
     }
 
-    pub fn value(&self, now: Instant) -> f32 {
+    // Solve for the remaining fraction r with r(0)=1, r'(0)=-velocity.
+    // Return both position and speed so crossing the target cannot stop a flick.
+    fn sample(&self, now: Instant) -> (f32, bool) {
         let t = now.saturating_duration_since(self.start).as_secs_f32() / self.scale;
-        if t >= settling().as_secs_f32() {
-            return self.to;
-        }
-        self.from + (self.to - self.from) * travelled(t)
+        let w = std::f32::consts::TAU / self.response;
+        let a = self.damping * w;
+        let b = a - self.velocity;
+        let d = (w * w - a * a).abs().sqrt();
+        let (c, s) = if self.damping > 1. {
+            let slow = ((-a + d) * t).exp();
+            let fast = ((-a - d) * t).exp();
+            ((slow + fast) * 0.5, (slow - fast) / (2. * d))
+        } else {
+            let decay = (-a * t).exp();
+            if self.damping == 1. {
+                (decay, t * decay)
+            } else {
+                (decay * (d * t).cos(), decay * (d * t).sin() / d)
+            }
+        };
+        let remaining = c + b * s;
+        let speed = -self.velocity * c + (a * self.velocity - w * w) * s;
+        let span = self.to - self.from;
+        let done = t > 0. && span.abs() * remaining.hypot(speed / w) <= self.tolerance;
+        (
+            if done {
+                self.to
+            } else {
+                self.from + span * (1. - remaining)
+            },
+            done,
+        )
     }
 
+    pub fn value(&self, now: Instant) -> f32 {
+        self.sample(now).0
+    }
     pub fn is_finished(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.start).as_secs_f32() / self.scale
-            >= settling().as_secs_f32()
+        self.sample(now).1
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn rises_monotonically_without_overshoot_and_settles() {
@@ -91,11 +159,30 @@ mod tests {
     }
 
     #[test]
+    fn both_presets_keep_signed_release_speed() {
+        let start = Instant::now();
+        for motion in [Motion::new(0.7, 1., start), Motion::snappy(0.7, 0., start)] {
+            let m = motion.with_speed(-2.);
+            let speed = (m.value(start + Duration::from_micros(100)) - m.from) * 10000.;
+            assert!((speed + 2.).abs() < 0.05);
+        }
+    }
+
+    #[test]
+    fn compact_menu_arrives_before_navigation() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let menu = Motion::snappy(0., 1., start);
+        assert!(menu.value(at(190)) > 0.99);
+        assert!(menu.value(at(220)) > 1.);
+    }
+
+    #[test]
     fn settles_in_under_half_a_second() {
-        let settle = settling();
-        assert!(
-            settle > Duration::from_millis(300) && settle < Duration::from_millis(500),
-            "{settle:?}"
-        );
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let normal = Motion::new(0., 1., start);
+        assert!(!normal.is_finished(at(300)));
+        assert!(normal.is_finished(at(490)));
     }
 }

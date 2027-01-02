@@ -1,4 +1,4 @@
-"""Check the signed app's disclosures against the reviewed device features."""
+"""Check source or packaged disclosures against the reviewed device features."""
 
 import plistlib
 import sys
@@ -10,7 +10,7 @@ def require(condition, message):
         raise SystemExit(message)
 
 
-app = Path(sys.argv[1])
+app = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1] / "bundle"
 info = plistlib.loads((app / "Info.plist").read_bytes())
 # Standard IETF algorithms (X25519, HKDF-SHA256, ChaCha20-Poly1305) outside the OS
 # need no export documentation unless the app ships on the App Store in France,

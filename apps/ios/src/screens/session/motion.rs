@@ -6,7 +6,119 @@ use gpui::{
     div, prelude::*, px, Animation, AnimationExt, App, ElementId, HighlightStyle, Hsla,
     IntoElement, SharedString, StyledText, Window,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use super::{EntryKind, Row, SessionConversation};
+use futures::FutureExt;
+use tokio::sync::watch;
+
+const FRAME: Duration = Duration::from_millis(16);
+
+/// Keep watching during the wait so a terminal snapshot or a decision
+/// interrupts the frame immediately. Clone only the value we will display.
+pub(super) async fn next_snapshot(
+    receiver: &mut watch::Receiver<SessionConversation>,
+    last: Option<(String, Instant)>,
+    executor: &gpui::BackgroundExecutor,
+) -> Option<SessionConversation> {
+    receiver.changed().await.ok()?;
+    if let Some((id, delay)) =
+        last.and_then(|(id, t)| FRAME.checked_sub(t.elapsed()).map(|delay| (id, delay)))
+    {
+        let mut frame = executor.timer(delay).fuse();
+        loop {
+            {
+                let value = receiver.borrow_and_update();
+                if streaming(&value) != Some(id.as_str()) {
+                    return Some(value.clone());
+                }
+            }
+            futures::select_biased! {
+                _ = frame => break,
+                changed = receiver.changed().fuse() => if changed.is_err() { break },
+            }
+        }
+    }
+    Some(receiver.borrow_and_update().clone())
+}
+
+pub(super) fn streaming(value: &SessionConversation) -> Option<&str> {
+    if !value.is_running()
+        || !value.is_loaded
+        || value.pending_approval.is_some()
+        || value.facts.as_ref().is_some_and(|f| f.awaiting_input)
+    {
+        return None;
+    }
+    let entry = value
+        .entries
+        .iter()
+        .rev()
+        .find(|e| !matches!(e.kind, EntryKind::Loading(_)))?;
+    matches!(entry.kind, EntryKind::Assistant(_)).then_some(entry.id.as_str())
+}
+
+#[derive(Default)]
+pub(super) struct Arrivals {
+    pub prompt: Option<(String, Instant)>,
+    pub reply: Option<(String, Instant)>,
+}
+
+impl Arrivals {
+    pub fn observe(&mut self, old: &[Row], rows: &[Row], shown: &SessionConversation) {
+        if !shown.is_running() || old.is_empty() {
+            return;
+        }
+        fn reply(row: &Row) -> Option<&super::Entry> {
+            let Row::Entry { entry, .. } = row else {
+                return None;
+            };
+            entry
+                .kind
+                .assistant_content()
+                .filter(|text| !text.is_empty())
+                .map(|_| entry)
+        }
+        let Some(entry) = rows
+            .iter()
+            .rev()
+            .take_while(|row| !row.opens_turn())
+            .find_map(reply)
+        else {
+            return;
+        };
+        if shown
+            .active_run
+            .as_ref()
+            .is_some_and(|run| *run != entry.run_id)
+            || old
+                .iter()
+                .rev()
+                .filter_map(reply)
+                .any(|prior| prior.id == entry.id)
+        {
+            return;
+        }
+        self.reply = Some((entry.id.clone(), Instant::now()));
+    }
+}
+
+pub(super) fn progress(
+    arrival: &Option<(String, Instant)>,
+    id: &str,
+    ms: u64,
+    window: &mut Window,
+) -> f32 {
+    let Some((_, start)) = arrival.as_ref().filter(|(key, _)| key == id) else {
+        return 1.;
+    };
+    let t = start.elapsed().as_secs_f32() / Duration::from_millis(ms).as_secs_f32();
+    if t >= 1. {
+        return 1.;
+    }
+    window.request_animation_frame();
+    1. - (1. - t).powi(3)
+}
 
 /// text-shimmer.tsx `bg-[length:250%_100%]`: the highlight gradient is this many label widths wide.
 const GRADIENT_SCALE: f32 = 2.5;

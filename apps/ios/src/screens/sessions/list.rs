@@ -20,7 +20,7 @@ use crate::services::conversation::Relation;
 use crate::services::projects::ProjectBadgeColor;
 use crate::services::sessions::search_pattern;
 use crate::services::ui_state::{SessionGroupMode, SessionListSection};
-use crate::shell::tabs::covered_bottom;
+use crate::shell::tabs::covered_bottom_for_window;
 use crate::shell::Route;
 use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
 use crate::ui::menu::NATURAL_LINE_HEIGHT;
@@ -33,6 +33,7 @@ use gpui::{
     Pixels, ScrollHandle, SharedString, Task, Window,
 };
 use server_contract::TaskId;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -95,6 +96,7 @@ pub struct SessionListScreen {
     /// The marker of each row a line joins.
     anchors: Anchors,
     loading_more: HashSet<String>,
+    pressed: Option<(SharedString, Task<()>)>,
     _ticker: Task<()>,
 }
 
@@ -158,6 +160,7 @@ impl SessionListScreen {
             sections: None,
             anchors: Rc::default(),
             loading_more: HashSet::new(),
+            pressed: None,
             _ticker: ticker,
         }
     }
@@ -270,7 +273,7 @@ impl SessionListScreen {
 
     /// `New chat` over the tab bar, in reach wherever the list is scrolled:
     /// the project it starts in, then the button.
-    fn new_chat_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn new_chat_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.palette().clone();
         let project = self
             .workspace
@@ -337,7 +340,7 @@ impl SessionListScreen {
             .absolute()
             .left(px(16.))
             .right(px(16.))
-            .bottom(covered_bottom(&window.insets()) + px(NEW_CHAT_GAP))
+            .bottom(covered_bottom_for_window(window) + px(NEW_CHAT_GAP))
             .flex()
             .flex_row()
             .items_center()
@@ -356,6 +359,8 @@ impl SessionListScreen {
                 let order = layout.apart(&workspace.related());
                 let delegations = layout.delegations();
                 let rows = RowsContext {
+                    folds: RefCell::default(),
+                    labels: RefCell::default(),
                     joined: delegations
                         .iter()
                         .flat_map(|(parent, kids)| kids.iter().chain([parent]))
@@ -374,13 +379,16 @@ impl SessionListScreen {
             .clone();
         let layout = &sections.layout;
         let rows_context = &sections.rows;
-        let collapsed = workspace.preferences().collapsed_sections.clone();
-        let scratch = workspace.scratch_project_ids();
+        let collapsed = &workspace.preferences().collapsed_sections;
+        let pinned_open = !collapsed.contains(&SessionListSection::Pinned);
+        let projects_open = !collapsed.contains(&SessionListSection::Projects);
+        let chats_open = !collapsed.contains(&SessionListSection::Chats);
+        let sessions_open = !collapsed.contains(&SessionListSection::Sessions);
         self.anchors.borrow_mut().clear();
         let mut column: Vec<AnyElement> = Vec::new();
 
         if !layout.pinned.is_empty() {
-            let open = !collapsed.contains(&SessionListSection::Pinned);
+            let open = pinned_open;
             column.push(self.section_header(
                 SessionListSection::Pinned,
                 layout.count(SessionListSection::Pinned),
@@ -410,7 +418,7 @@ impl SessionListScreen {
         }
 
         if layout.group_mode == SessionGroupMode::Project {
-            let open = !collapsed.contains(&SessionListSection::Projects);
+            let open = projects_open;
             column.push(self.section_header(
                 SessionListSection::Projects,
                 layout.count(SessionListSection::Projects),
@@ -447,7 +455,7 @@ impl SessionListScreen {
             }
 
             if !(layout.filtering && layout.chats.is_empty()) {
-                let open = !collapsed.contains(&SessionListSection::Chats);
+                let open = chats_open;
                 column.push(self.section_header(
                     SessionListSection::Chats,
                     layout.count(SessionListSection::Chats),
@@ -461,8 +469,7 @@ impl SessionListScreen {
                         empty_line(12., "No chats", cx).into_any_element()
                     } else {
                         self.foldable_rows(
-                            "chats".into(),
-                            scratch,
+                            None,
                             &layout.chats,
                             2.,
                             10.,
@@ -476,7 +483,7 @@ impl SessionListScreen {
                 }
             }
         } else {
-            let open = !collapsed.contains(&SessionListSection::Sessions);
+            let open = sessions_open;
             column.push(self.section_header(
                 SessionListSection::Sessions,
                 layout.count(SessionListSection::Sessions),
@@ -666,7 +673,7 @@ impl SessionListScreen {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = cx.palette().clone();
-        let project = group.project.clone();
+        let project = &group.project;
         let (open, has_archived) = {
             let workspace = self.workspace.read(cx);
             (
@@ -802,17 +809,7 @@ impl SessionListScreen {
         } else if group.rows.is_empty() {
             Some(empty_line(20., "No chats", cx).into_any_element())
         } else {
-            Some(self.foldable_rows(
-                format!("project:{id}"),
-                vec![id.clone()],
-                &group.rows,
-                0.,
-                20.,
-                false,
-                rows,
-                window,
-                cx,
-            ))
+            Some(self.foldable_rows(Some(&id), &group.rows, 0., 20., false, rows, window, cx))
         };
         div()
             .flex()
@@ -948,8 +945,7 @@ impl SessionListScreen {
     #[allow(clippy::too_many_arguments)]
     fn foldable_rows(
         &mut self,
-        key: String,
-        project_ids: Vec<String>,
+        project: Option<&str>,
         rows: &[SessionListRow],
         spacing: f32,
         base_padding: f32,
@@ -959,37 +955,50 @@ impl SessionListScreen {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let p = cx.palette().clone();
-        let (unheld, focused, unfolded) = {
-            let workspace = self.workspace.read(cx);
-            (
-                workspace.unheld(&project_ids),
-                workspace.focused_session_id.clone(),
-                workspace.unfolded_groups.contains(&key),
-            )
-        };
-        let folded_preview = preview(rows, focused.as_deref(), unheld);
-        let folded = folded_preview.hidden_count > 0 && !unfolded;
-        // Unfolded with rows still on the host: offer those instead of folding.
-        let more = if folded {
-            folded_preview.hidden_count
-        } else {
-            unheld
-        };
-        let shown = if folded {
-            folded_preview.visible.as_ref()
-        } else {
-            rows
-        };
+        let workspace = self.workspace.read(cx);
+        let focused = workspace.focused_session_id.as_deref();
+        let mut folds = context.folds.borrow_mut();
+        let cache_key = project.unwrap_or_default();
+        if !folds.contains_key(cache_key) {
+            let (key, project_ids) = match project {
+                Some(id) => (format!("project:{id}"), vec![id.to_owned()]),
+                None => ("chats".to_owned(), workspace.scratch_project_ids()),
+            };
+            let unheld = workspace.unheld(&project_ids);
+            let unfolded = workspace.unfolded_groups.contains(&key);
+            let preview = preview(rows, focused, unheld);
+            let visible = match preview.visible {
+                Cow::Owned(rows) if !unfolded => Some(rows),
+                _ => None,
+            };
+            folds.insert(
+                cache_key.to_owned(),
+                Rc::new(Fold {
+                    key,
+                    project_ids,
+                    unheld,
+                    unfolded,
+                    hidden: preview.hidden_count,
+                    visible,
+                }),
+            );
+        }
+        let fold = folds[cache_key].clone();
+        let unheld = fold.unheld;
+        let unfolded = fold.unfolded;
+        let folded = fold.hidden > 0 && !unfolded;
+        let more = if folded { fold.hidden } else { unheld };
+        let shown = fold.visible.as_deref().unwrap_or(rows);
         // What waits on the user is never dimmed.
         let faded = shown
             .last()
             .filter(|row| folded && RunState::of(&row.session) != RunState::NeedsInput)
-            .map(|row| row.session.id.clone());
+            .map(SessionListRow::id);
+        let faded = faded.filter(|id| Some(*id) != focused);
         let mut children: Vec<AnyElement> = shown
             .iter()
             .map(|row| {
-                let fade =
-                    faded.as_deref() == Some(row.id()) && focused.as_deref() != Some(row.id());
+                let fade = faded == Some(row.id());
                 self.session_row(
                     row,
                     base_padding,
@@ -1002,8 +1011,9 @@ impl SessionListScreen {
                 )
             })
             .collect();
-        if folded_preview.hidden_count > 0 {
-            let loading = self.loading_more.contains(&key);
+        if fold.hidden > 0 {
+            let key = &fold.key;
+            let loading = self.loading_more.contains(key);
             let label = if more > 0 {
                 format!("Show {more} more")
             } else {
@@ -1029,8 +1039,8 @@ impl SessionListScreen {
                     .when(!loading, |row| {
                         row.on_click(cx.listener(move |this, _, _, cx| {
                             this.show_more_or_fewer(
-                                key.clone(),
-                                project_ids.clone(),
+                                fold.key.clone(),
+                                fold.project_ids.clone(),
                                 unheld,
                                 unfolded,
                                 cx,
@@ -1086,6 +1096,23 @@ impl SessionListScreen {
         cx.notify();
     }
 
+    // Touch taps deliver mouse down and up together on release. Observe the
+    // initial contact without claiming the drag from scrolling or long press.
+    fn press_row(&mut self, id: SharedString, cx: &mut Context<Self>) {
+        let reset = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(650))
+                .await;
+            this.update(cx, |this, cx| {
+                this.pressed = None;
+                cx.notify();
+            })
+            .ok();
+        });
+        self.pressed = Some((id, reset));
+        cx.notify();
+    }
+
     /// Session row honoring `ShowOptions` (`updated_time`, `pull_request`,
     /// `branch`, `summary`) and scheduled automation `next_run_at`.
     #[allow(clippy::too_many_arguments)]
@@ -1106,11 +1133,23 @@ impl SessionListScreen {
         let show = workspace.preferences().show;
         let leading = workspace.leading_marker(session, true);
         let subline = workspace.subline(row, show_project_origin);
-        let branch = show
-            .branch
-            .then(|| session.branch.clone())
-            .flatten()
-            .filter(|b| !b.is_empty());
+        let mut labels = context.labels.borrow_mut();
+        let labels = labels.get(row.id()).cloned().unwrap_or_else(|| {
+            let value = Rc::new(RowLabels {
+                id: session.id.clone(),
+                element: format!("session-{}", row.id()).into(),
+                title: session.display_title().to_owned().into(),
+                branch: session
+                    .branch
+                    .as_ref()
+                    .filter(|b| show.branch && !b.is_empty())
+                    .cloned()
+                    .map(Into::into),
+            });
+            labels.insert(session.id.clone(), value.clone());
+            value
+        });
+        let branch = labels.branch.clone();
         let pr = show.pull_request.then_some(session.merge_state).flatten();
         let focused = workspace.focused_session_id.as_deref() == Some(&session.id);
         let next_run = (!session.is_running)
@@ -1120,7 +1159,7 @@ impl SessionListScreen {
             .filter(|a| a.enabled && !a.completed)
             .and_then(|a| a.next_run_at);
 
-        let id = session.id.clone();
+        let id = &session.id;
         let marker = glyphs::leading_marker(
             &leading,
             16.,
@@ -1131,9 +1170,7 @@ impl SessionListScreen {
                 p.bg
             },
         );
-        let anchors = context.anchors.clone();
-        let anchor_id = id.clone();
-        let joined = context.joined.contains(&id);
+        let joined = context.joined.contains(id);
         let nested = row.depth > 0;
         let waiting = row.waiting_descendants;
         let updated = show.updated_time.then_some(match next_run {
@@ -1214,10 +1251,24 @@ impl SessionListScreen {
                     .into_any_element(),
             );
         }
-        let open_id = id.clone();
-        let menu_id = id.clone();
+        let open_id = labels.clone();
+        let menu_id = labels.clone();
+        let screen = cx.weak_entity();
+        let pressed = self
+            .pressed
+            .as_ref()
+            .is_some_and(|(id, _)| *id == labels.element);
+        let press_id = labels.element.clone();
+        let target = screen.clone();
+        let fill = blend(blend(p.bg, p.pressed), p.pressed);
+        let shadow = || {
+            vec![
+                gpui::BoxShadow::new(px(0.), px(2.), p.scrim.opacity(0.35)).blur_radius(px(6.)),
+                gpui::BoxShadow::new(px(0.), px(0.), p.grabber).spread_radius(px(0.75)),
+            ]
+        };
         let line = div()
-            .id(ElementId::Name(format!("session-{id}").into()))
+            .id(ElementId::Name(labels.element.clone()))
             .debug_selector(|| format!("session-{id}"))
             .relative()
             .flex()
@@ -1230,7 +1281,36 @@ impl SessionListScreen {
             .pr(px(10.))
             .rounded(px(6.))
             .when(focused, |r| r.bg(p.pressed))
-            .active(|s| s.bg(p.pressed))
+            // Paint the outline outside the row without changing its hit area.
+            .active(|s| s.bg(fill).shadow(shadow()))
+            .when(pressed, |s| s.bg(fill).shadow(shadow()))
+            .child(
+                canvas(
+                    |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+                    move |_, hitbox, window, _| {
+                        window.on_mouse_event(
+                            move |e: &gpui::TouchDragEvent, phase, window, cx| {
+                                if phase == gpui::DispatchPhase::Bubble
+                                    && e.phase == gpui::TouchPhase::Started
+                                    && hitbox.is_hovered(window)
+                                {
+                                    target
+                                        .update(cx, |this, cx| this.press_row(press_id.clone(), cx))
+                                        .ok();
+                                }
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .inset_0()
+                .size_full(),
+            )
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                if this.pressed.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .relative()
@@ -1240,6 +1320,8 @@ impl SessionListScreen {
                     .justify_center()
                     .child(marker)
                     .when(joined, |m| {
+                        let anchors = context.anchors.clone();
+                        let anchor_id = id.clone();
                         m.child(
                             canvas(
                                 move |bounds, _, _| {
@@ -1268,7 +1350,7 @@ impl SessionListScreen {
                                 .text_ellipsis()
                                 .text_style(if nested { NESTED_TITLE } else { ROW_TITLE })
                                 .text_color(if session.has_title() { p.fg } else { p.t400 })
-                                .child(SharedString::from(session.display_title().to_owned())),
+                                .child(labels.title.clone()),
                         ),
                     )
                     .when(!facts.is_empty(), |column| {
@@ -1331,16 +1413,21 @@ impl SessionListScreen {
                 )))
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                let id = open_id.clone();
+                this.pressed = None;
                 this.workspace
-                    .update(cx, |w, cx| w.open_session(&id, window, cx));
+                    .update(cx, |w, cx| w.open_session(&open_id.id, window, cx));
             }))
-            .on_aux_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                if event.is_secondary() {
-                    let view =
-                        SessionRowMenu::view(this.workspace.downgrade(), menu_id.clone(), cx);
-                    this.present(view, false, cx);
-                }
+            .child(crate::ui::long_press::long_press_target(move |_, cx| {
+                screen
+                    .update(cx, |this, cx| {
+                        let view = SessionRowMenu::view(
+                            this.workspace.downgrade(),
+                            menu_id.id.clone(),
+                            cx,
+                        );
+                        this.present(view, false, cx);
+                    })
+                    .ok();
             }));
         if row.tails.is_empty() {
             return line.into_any_element();
@@ -1421,7 +1508,27 @@ fn subline_fact(subline: &Subline, p: &Palette) -> AnyElement {
         .into_any_element()
 }
 
+struct Fold {
+    key: String,
+    project_ids: Vec<String>,
+    unheld: usize,
+    unfolded: bool,
+    hidden: usize,
+    visible: Option<Vec<SessionListRow>>,
+}
+
+struct RowLabels {
+    id: String,
+    element: SharedString,
+    title: SharedString,
+    branch: Option<SharedString>,
+}
+
 struct RowsContext {
+    // Populated only for expanded groups and rows actually shown. Sections
+    // are discarded on workspace changes, including folding and focus.
+    folds: RefCell<HashMap<String, Rc<Fold>>>,
+    labels: RefCell<HashMap<String, Rc<RowLabels>>>,
     /// The rows whose markers the lines need.
     joined: HashSet<String>,
     anchors: Anchors,
@@ -1475,9 +1582,9 @@ impl Render for SessionListScreen {
                         }
                     })
                     .px(px(8.))
-                    .when(typing, |d| d.mb(covered_bottom(&window.insets())))
+                    .when(typing, |d| d.mb(covered_bottom_for_window(window)))
                     .when(floats_new_chat, |d| {
-                        d.pb(covered_bottom(&window.insets()) + px(NEW_CHAT_CLEARANCE))
+                        d.pb(covered_bottom_for_window(window) + px(NEW_CHAT_CLEARANCE))
                     })
                     .child(if let Some(pattern) = &self.pattern {
                         self.filtered(pattern, cx)
@@ -1488,7 +1595,8 @@ impl Render for SessionListScreen {
             .when(floats_new_chat, |screen| {
                 // Fade the scrolling text before it reaches the translucent
                 // project chip. Swipes still scroll the list underneath.
-                let covered = covered_bottom(&window.insets()) + px(NEW_CHAT_GAP + NEW_CHAT_HEIGHT);
+                let covered =
+                    covered_bottom_for_window(window) + px(NEW_CHAT_GAP + NEW_CHAT_HEIGHT);
                 screen
                     .child(
                         div()
@@ -1729,6 +1837,35 @@ mod tests {
     }
 
     #[gpui::test]
+    fn holding_a_session_opens_its_menu_with_one_impact(cx: &mut TestAppContext) {
+        let (list, cx, _runtime, _desk) = open_list(
+            cx,
+            vec![session("live", "app", "Review", 1)],
+            |_| {},
+            |_| {},
+        );
+        draw(cx);
+        let position = cx.debug_bounds("session-live").unwrap().center();
+        crate::bridge::haptics::take_counts();
+        cx.simulate_event(gpui::TouchDragEvent {
+            phase: gpui::TouchPhase::Started,
+            start_position: position,
+            position,
+        });
+        list.read_with(cx, |list, _| assert!(list.pressed.is_some()));
+        assert_eq!(crate::bridge::haptics::take_counts(), [0; 6]);
+        cx.simulate_event(gpui::LongPressEvent {
+            phase: gpui::TouchPhase::Started,
+            start_position: position,
+            position,
+        });
+        list.read_with(cx, |list, cx| {
+            assert!(list.workspace.read(cx).shell.sheets.read(cx).is_presented());
+        });
+        assert_eq!(crate::bridge::haptics::take_counts(), [0, 1, 0, 0, 0, 0]);
+    }
+
+    #[gpui::test]
     fn the_chats_header_opens_their_archive_and_leaves_the_section_open(cx: &mut TestAppContext) {
         let (list, cx, _runtime, desk) = open_list(
             cx,
@@ -1844,7 +1981,7 @@ mod tests {
         let insets = cx.update(|window, _| window.insets());
         assert_eq!(
             button.bottom(),
-            px(874.) - covered_bottom(&insets) - px(NEW_CHAT_GAP)
+            px(874.) - crate::shell::tabs::covered_bottom(&insets) - px(NEW_CHAT_GAP)
         );
         assert_eq!(button.right(), px(402. - 16.));
         assert!(chip.right() <= button.left(), "the project comes first");

@@ -259,6 +259,11 @@ fn save_with_hook(
             .as_file()
             .set_permissions(metadata.permissions())?;
     }
+    // MoveFileExW must be able to replace the destination. Release our
+    // read/write handle once its metadata has been copied. The final hash
+    // below uses a fresh handle that also closes before persist.
+    #[cfg(windows)]
+    drop(original);
     temporary.as_file().sync_all()?;
     let metadata = temporary.as_file().metadata()?;
     hook(SaveStage::BeforeRename, temporary.as_file_mut())?;
@@ -292,6 +297,27 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::{self, Write};
+
+    #[cfg(windows)]
+    #[test]
+    fn guarded_replace_releases_destination_handles_before_commit() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().canonicalize().unwrap().join("note.md");
+        fs::write(&target, b"agent").unwrap();
+        let stale = save(&target, b"user", Some(&revision(b"before")), || Ok(()));
+        assert!(matches!(stale, Err(FilesystemError::RevisionConflict)));
+        assert_eq!(fs::read(&target).unwrap(), b"agent");
+        save(&target, b"merged", Some(&revision(b"agent")), || {
+            // Sharing disabled: even one lingering reader or writer fails this.
+            File::options().read(true).share_mode(0).open(&target)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"merged");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn rejects_a_directory_entry_replaced_after_hashing() {

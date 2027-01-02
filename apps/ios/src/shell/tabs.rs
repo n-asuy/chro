@@ -100,6 +100,11 @@ pub const BAR_HEIGHT: f32 = 49.;
 
 /// How much of a tab's screen the bar covers from the bottom edge. While the
 /// keyboard is up it covers the bar, so the keyboard's height is the answer.
+pub fn covered_bottom_for_window(window: &mut Window) -> Pixels {
+    crate::bridge::keyboard::live_ime_bottom(window)
+        .max(window.insets().safe_area.bottom + px(BAR_HEIGHT))
+}
+
 pub fn covered_bottom(insets: &WindowInsets) -> Pixels {
     if insets.ime.bottom > Pixels::ZERO {
         insets.ime.bottom

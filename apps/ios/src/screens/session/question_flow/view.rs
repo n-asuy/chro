@@ -480,7 +480,7 @@ fn body_scroll(
 ) -> ScrollHandle {
     let typing = input.read(cx).focus_handle().is_focused(window);
     let keyboard = if typing {
-        window.insets().ime.bottom
+        crate::bridge::keyboard::live_ime_bottom(window)
     } else {
         Pixels::ZERO
     };

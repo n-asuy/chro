@@ -16,7 +16,7 @@ use crate::services::conversation::{
 };
 use crate::services::sessions::{MergeState, SessionSummary};
 use crate::services::Client;
-use crate::shell::tabs::covered_bottom;
+use crate::shell::tabs::covered_bottom_for_window;
 use crate::shell::{Route, Tab};
 use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
 use crate::ui::agent_logo::agent_logo_or_fallback;
@@ -719,7 +719,7 @@ impl Render for InboxScreen {
             .map(|(n, (item, session))| self.unread_row(item, session, n == 0, cx))
             .collect();
         let is_empty = waiting.is_empty() && unread.is_empty();
-        let bottom = covered_bottom(&window.insets());
+        let bottom = covered_bottom_for_window(window);
         div()
             .size_full()
             .flex()

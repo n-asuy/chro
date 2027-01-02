@@ -4,7 +4,7 @@
 //! opens an automation's session on tap.
 use crate::screens::sessions::layout::{relative_time, Badge};
 use crate::screens::sessions::store::Workspace;
-use crate::shell::tabs::covered_bottom;
+use crate::shell::tabs::covered_bottom_for_window;
 use crate::theme::{Palette, TextStyle, TextStyled, ThemeExt};
 use crate::ui::agent_logo::agent_logo;
 use crate::ui::{glyphs, icon, icon_button, tab_header};
@@ -375,7 +375,7 @@ impl Render for AutomationsScreen {
                 .overflow_y_scroll()
                 .px(px(12.))
                 // The last rows scroll clear of the tab bar.
-                .pb(covered_bottom(&window.insets()) + px(24.))
+                .pb(covered_bottom_for_window(window) + px(24.))
                 .flex()
                 .flex_col()
                 .gap(px(6.))

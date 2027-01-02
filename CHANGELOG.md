@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.88
+
+- On iPhone, the composer, tab bars, and sheets move with the keyboard, even as you swipe down to dismiss it. Compact menus and action sheets open faster and close with a short downward flick, matching the speed of your finger as you lift it. Animations run at up to 120 Hz on supported displays, and you’ll feel a subtle tap when you make a selection
+- On iPhone, sent messages glide into the conversation and replies fade in as they stream, without moving earlier messages. If you’ve scrolled up, the button to return to the latest message slides into view while your reading position stays put
+- While connected, Chro preloads active, waiting, pinned, and recent conversations on iPhone so you see messages right away when you open or revisit a chat, without a loading spinner. Session rows lift as soon as you touch them. Press and hold to see actions without opening the chat
+- In **Settings › Developer** on desktop, large worktree lists now render only the rows in view, and project filters wrap onto new lines. Chro scans and caches disk usage for multiple worktrees in parallel so the list updates right away when you reload it or delete a worktree
+
 ## 0.1.87
 
 - Open the archive at the right of **Chats** in the desktop sidebar or in **Sessions** on iPhone without collapsing the section. Search and restore archived chats, including older chats from **General**. On iPhone, project archive buttons line up on the right. On desktop, the Japanese label is now **汎用チャット**, the search hint follows your language setting, and the **Restore** tooltip disappears after you restore a chat

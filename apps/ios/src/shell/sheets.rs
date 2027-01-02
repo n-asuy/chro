@@ -3,20 +3,20 @@
 //! and fall are a spring sampled per frame and applied as the panel's offset,
 //! so content a sheet loads a moment later moves with it. Dragging the grabber
 //! down lowers it.
-use super::motion::Motion;
+use super::motion::{Motion, Samples};
 use crate::theme::ThemeExt;
 use gpui::{
     canvas, div, prelude::*, px, AnyView, Bounds, Context, DispatchPhase, IntoElement, Pixels,
     TouchDragEvent, TouchPhase, Window,
 };
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
 
 /// A drag lowers the sheet when it travels this far.
 const DISMISS_DISTANCE: f32 = 120.;
 /// Height of the zone at the panel's top that a finger can drag.
-const GRAB_ZONE: f32 = 28.;
+const GRAB_ZONE: f32 = 56.;
 
 struct Layer {
     id: u64,
@@ -31,7 +31,7 @@ struct Layer {
     drag: Rc<Cell<f32>>,
     /// The touch under way began on the grabber. Decided once: the panel
     /// moves with the finger, so its top is elsewhere by the next event.
-    grabbed: Rc<Cell<bool>>,
+    gesture: Rc<RefCell<Option<Pull>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,49 @@ enum Shape {
     Tall,
     /// Fitted, its page grey under white tables.
     Grouped,
+}
+
+#[derive(Default)]
+struct Pull {
+    samples: Samples,
+    moved: bool,
+    active: bool,
+}
+
+// Claiming a TouchDrag suppresses GPUI's tap synthesis. Restore the same
+// down/up pair for a stationary header touch after dispatch has unwound.
+fn forward_tap(position: gpui::Point<Pixels>, window: &Window, cx: &mut gpui::App) {
+    use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+    window.defer(cx, move |window, cx| {
+        window.dispatch_event(
+            PlatformInput::MouseDown(MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                first_mouse: false,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            PlatformInput::MouseUp(MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                click_count: 1,
+                modifiers: Default::default(),
+            }),
+            cx,
+        );
+    });
+}
+
+impl Shape {
+    fn motion(self, from: f32, to: f32, now: Instant) -> Motion {
+        match self {
+            Self::Tall => Motion::new(from, to, now),
+            _ => Motion::snappy(from, to, now),
+        }
+    }
 }
 
 /// The tallest a fitted sheet grows: the scrim always shows above it, so a
@@ -86,10 +129,6 @@ impl Sheets {
         }
     }
 
-    fn motion(&self, from: f32, to: f32, now: Instant) -> Motion {
-        Motion::new(from, to, now).scaled(self.motion_scale.unwrap_or(1.))
-    }
-
     /// Shows `view` in a sheet, replacing the one on screen. A tall sheet
     /// takes 92% of the screen; a fitted one takes its content's height.
     pub fn present(&mut self, view: AnyView, tall: bool, cx: &mut Context<Self>) {
@@ -110,11 +149,13 @@ impl Sheets {
             id: self.next_id,
             view,
             shape,
-            motion: self.motion(0., 1., now),
+            motion: shape
+                .motion(0., 1., now)
+                .scaled(self.motion_scale.unwrap_or(1.)),
             leaving: false,
             height: Rc::default(),
             drag: Rc::default(),
-            grabbed: Rc::default(),
+            gesture: Rc::default(),
         });
         cx.notify();
     }
@@ -127,7 +168,7 @@ impl Sheets {
         let insets = window.insets();
         fitted_max_height(window.viewport_size().height, insets.effective().top)
             - px(GRABBER_ROW)
-            - bottom_padding(insets.ime.bottom)
+            - bottom_padding(crate::bridge::keyboard::sample(window))
     }
 
     /// Skips the motion: sheets on their way down are gone, the rest at rest.
@@ -153,26 +194,32 @@ impl Sheets {
     fn lower_all(&mut self, now: Instant) {
         let scale = self.motion_scale.unwrap_or(1.);
         for layer in self.layers.iter_mut().filter(|l| !l.leaving) {
-            layer.motion = Motion::new(layer.motion.value(now), 0., now).scaled(scale);
+            layer.motion = layer
+                .shape
+                .motion(layer.motion.value(now), 0., now)
+                .scaled(scale);
             layer.leaving = true;
         }
     }
 
     /// The end of a drag: lower the sheet from where the finger left it, or
     /// let it rise back.
-    fn release(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn release(&mut self, id: u64, speed: f32, cancelled: bool, cx: &mut Context<Self>) {
         let now = Instant::now();
         let scale = self.motion_scale.unwrap_or(1.);
         if let Some(layer) = self.layers.iter_mut().find(|l| l.id == id && !l.leaving) {
             let pulled = layer.drag.replace(0.);
             let travel = layer.height.get().map_or(1., f32::from).max(1.);
             let shown = (1. - pulled / travel).clamp(0., 1.);
-            if pulled > DISMISS_DISTANCE {
-                layer.motion = Motion::new(shown, 0., now).scaled(scale);
-                layer.leaving = true;
+            layer.leaving =
+                !cancelled && (pulled > DISMISS_DISTANCE || (pulled >= 48. && speed >= 800.));
+            let motion = if layer.leaving {
+                crate::bridge::haptics::soft_impact();
+                layer.shape.motion(shown, 0., now)
             } else {
-                layer.motion = Motion::new(shown, 1., now).scaled(scale);
-            }
+                Motion::new(shown, 1., now)
+            };
+            layer.motion = motion.with_speed(-speed / travel).scaled(scale);
         }
         cx.notify();
     }
@@ -186,18 +233,29 @@ impl Render for Sheets {
         if self.layers.is_empty() {
             return div();
         }
+        // Start compact entrances only once the layout pass has measured the panel.
+        for layer in &mut self.layers {
+            if layer.shape != Shape::Tall
+                && layer.height.get().is_none()
+                && layer.motion.from == 0.
+                && !layer.leaving
+            {
+                layer.motion.start = now;
+            }
+        }
         if self.layers.iter().any(|l| !l.motion.is_finished(now)) {
             window.request_animation_frame();
         }
         let p = cx.palette().clone();
         let screen = window.viewport_size().height;
         let top_inset = window.insets().effective().top;
-        let padding = bottom_padding(window.insets().ime.bottom);
+        let padding = bottom_padding(crate::bridge::keyboard::live_ime_bottom(window));
         let scrim = self
             .layers
             .iter()
             .map(|l| l.motion.value(now))
-            .fold(0f32, f32::max);
+            .fold(0f32, f32::max)
+            .min(1.);
         let presented = self.is_presented();
         let mut scrim_color = p.scrim;
         scrim_color.a *= scrim;
@@ -214,11 +272,17 @@ impl Render for Sheets {
         );
         for layer in &self.layers {
             let shown = layer.motion.value(now);
-            let travel = layer.height.get().unwrap_or(screen);
+            let travel = layer.height.get().unwrap_or_else(|| match layer.shape {
+                Shape::Tall => tall_height(screen, top_inset),
+                _ => fitted_max_height(screen, top_inset),
+            });
             let offset = travel * (1. - shown) + px(layer.drag.get().max(0.));
             let measured = layer.height.clone();
             let drag = layer.drag.clone();
-            let grabbed = layer.grabbed.clone();
+            let gesture = layer.gesture.clone();
+            // A returning header can pass under a new touch in the body.
+            // Keep normal taps enabled while the panel is still moving.
+            let can_start = !layer.leaving && (travel * (1. - shown)).abs() <= px(6.);
             let id = layer.id;
             let sheets = cx.entity().downgrade();
             let grab_zone = Rc::new(Cell::new(Bounds::<Pixels>::default()));
@@ -278,7 +342,7 @@ impl Render for Sheets {
                             },
                             move |_, _, window, _| {
                                 let drag = drag.clone();
-                                let grabbed = grabbed.clone();
+                                let gesture = gesture.clone();
                                 let sheets = sheets.clone();
                                 let zone = grab_zone.clone();
                                 window.on_mouse_event(
@@ -286,32 +350,45 @@ impl Render for Sheets {
                                         if phase != DispatchPhase::Bubble {
                                             return;
                                         }
-                                        match event.phase {
-                                            TouchPhase::Started => {
-                                                grabbed.set(
-                                                    zone.get().contains(&event.start_position),
-                                                );
-                                                if grabbed.get() {
-                                                    window.prevent_default();
-                                                }
+                                        let mut gesture = gesture.borrow_mut();
+                                        if event.phase == TouchPhase::Started {
+                                            if can_start
+                                                && zone.get().contains(&event.start_position)
+                                            {
+                                                // GPUI offers a drag only at touch down.
+                                                window.prevent_default();
+                                                *gesture = Some(Pull::default());
+                                            } else {
+                                                *gesture = None;
                                             }
-                                            TouchPhase::Moved => {
-                                                if grabbed.get() {
-                                                    drag.set(f32::from(
-                                                        event.position.y - event.start_position.y,
-                                                    ));
-                                                    window.refresh();
-                                                }
+                                        }
+                                        let Some(pull) = gesture.as_mut() else {
+                                            return;
+                                        };
+                                        let delta = event.position - event.start_position;
+                                        let y = f32::from(delta.y);
+                                        let speed = pull.samples.record(Instant::now(), y);
+                                        pull.moved |= y.abs() > 6. || f32::from(delta.x).abs() > 6.;
+                                        pull.active |= y > 6. && y > f32::from(delta.x).abs();
+                                        if pull.active {
+                                            drag.set(y.max(0.));
+                                            window.refresh();
+                                        }
+                                        if matches!(
+                                            event.phase,
+                                            TouchPhase::Ended | TouchPhase::Cancelled
+                                        ) {
+                                            let cancelled = event.phase == TouchPhase::Cancelled;
+                                            if pull.active {
+                                                sheets
+                                                    .update(cx, |sheets, cx| {
+                                                        sheets.release(id, speed, cancelled, cx)
+                                                    })
+                                                    .ok();
+                                            } else if !pull.moved && !cancelled {
+                                                forward_tap(event.position, window, cx);
                                             }
-                                            TouchPhase::Ended | TouchPhase::Cancelled => {
-                                                if grabbed.replace(false) {
-                                                    sheets
-                                                        .update(cx, |sheets, cx| {
-                                                            sheets.release(id, cx)
-                                                        })
-                                                        .ok();
-                                                }
-                                            }
+                                            *gesture = None;
                                         }
                                     },
                                 );
@@ -344,6 +421,85 @@ mod tests {
     }
 
     #[gpui::test]
+    fn header_tap_survives_drag_tracking(cx: &mut TestAppContext) {
+        struct Header(Rc<Cell<usize>>);
+        impl Render for Header {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let count = self.0.clone();
+                div()
+                    .id("done")
+                    .w_full()
+                    .h(px(48.))
+                    .on_click(move |_, _, _| count.set(count.get() + 1))
+                    .child("Done")
+            }
+        }
+        let (sheets, cx) = sheets(cx);
+        let count = Rc::new(Cell::new(0));
+        sheets.update_in(cx, |sheets, _, cx| {
+            sheets.present(cx.new(|_| Header(count.clone())).into(), false, cx);
+            sheets.settle_for_tests();
+        });
+        cx.run_until_parked();
+        let top = sheets.update_in(cx, |s, w, _| {
+            w.viewport_size().height - s.layers[0].height.get().unwrap()
+        });
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            cx.simulate_event(gpui::TouchEvent {
+                id: gpui::TouchId(1),
+                phase,
+                position: gpui::point(px(40.), top + px(43.)),
+                predicted_position: None,
+                force: None,
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(count.get(), 1);
+        for (phase, dy) in [
+            (TouchPhase::Started, 0.),
+            (TouchPhase::Moved, 130.),
+            (TouchPhase::Ended, 130.),
+        ] {
+            cx.simulate_event(gpui::TouchEvent {
+                id: gpui::TouchId(2),
+                phase,
+                position: gpui::point(px(40.), top + px(43. + dy)),
+                predicted_position: None,
+                force: None,
+            });
+        }
+        sheets.read_with(cx, |s, _| assert!(!s.is_presented()));
+        assert_eq!(count.get(), 1);
+    }
+
+    #[gpui::test]
+    fn short_fast_pull_carries_speed_but_slow_pull_returns(cx: &mut TestAppContext) {
+        let (sheets, cx) = sheets(cx);
+        for ms in [200, 85] {
+            sheets.update_in(cx, |sheets, _, cx| {
+                sheets.present(cx.new(|_| Content).into(), false, cx);
+                let layer = sheets.layers.last().unwrap();
+                let id = layer.id;
+                layer.height.set(Some(px(300.)));
+                layer.drag.set(84.);
+                let mut samples = Samples::default();
+                let now = Instant::now();
+                samples.record(now, 0.);
+                let speed = samples.record(now + std::time::Duration::from_millis(ms), 84.);
+                sheets.release(id, speed, false, cx);
+                let layer = sheets.layers.last().unwrap();
+                assert_eq!(layer.leaving, ms == 85);
+                if layer.leaving {
+                    let m = layer.motion;
+                    assert!(
+                        m.value(m.start + std::time::Duration::from_millis(1)) < m.from - 0.003
+                    );
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
     fn presenting_replaces_and_dismissing_lowers(cx: &mut TestAppContext) {
         let (sheets, cx) = sheets(cx);
         sheets.update_in(cx, |sheets, _, cx| {
@@ -366,10 +522,10 @@ mod tests {
         });
         sheets.update_in(cx, |sheets, _, cx| {
             sheets.layers[0].drag.set(40.);
-            sheets.release(id, cx);
+            sheets.release(id, 0., false, cx);
             assert!(sheets.is_presented());
             sheets.layers[0].drag.set(DISMISS_DISTANCE + 10.);
-            sheets.release(id, cx);
+            sheets.release(id, 0., false, cx);
             assert!(!sheets.is_presented());
         });
     }

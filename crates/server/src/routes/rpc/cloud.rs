@@ -867,11 +867,10 @@ mod tests {
         let task = app.task(&project, "guest run").await;
         let session = Uuid::new_v4();
         let mut run = TaskRun::new_local(task.id, None);
-        run.workspace_path = Some(
-            repository_path(&app.state, session)
-                .to_string_lossy()
-                .into_owned(),
-        );
+        // Startup housekeeping clears workspace paths that do not exist.
+        let checkout = repository_path(&app.state, session);
+        std::fs::create_dir_all(&checkout).unwrap();
+        run.workspace_path = Some(checkout.to_string_lossy().into_owned());
         run.insert(app.pool()).await.unwrap();
         let routes = crate::routes::protected_routes().with_state(app.state);
         for (method, action) in [
